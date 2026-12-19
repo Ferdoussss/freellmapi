@@ -1,6 +1,9 @@
 services:
   freellmapi:
-    image: ghcr.io/tashfeenahmed/freellmapi:latest
+    # Upstream publishes :latest on release; this fork publishes :main (and a
+    # per-commit :sha-<sha>) from its own workflow. Set FREELMAPI_IMAGE in .env
+    # to run the fork image without editing this file.
+    image: ${FREELMAPI_IMAGE:-ghcr.io/tashfeenahmed/freellmapi:latest}
     build:
       context: .
       dockerfile: Dockerfile

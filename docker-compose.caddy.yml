@@ -1,0 +1,48 @@
+# Optional HTTPS front door. Use it together with the base file:
+#
+#   echo 'FREELMAPI_DOMAIN=llm.example.com' >> .env
+#   docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
+#
+# Caddy obtains and renews a certificate automatically. Ports 80 and 443 must be
+# reachable from the internet for the ACME challenge, and the domain's DNS must
+# point at this host. The app stays bound to 127.0.0.1:3001, so only Caddy is
+# publicly reachable. For a LAN-only name (for example `llm.home.arpa`) Caddy
+# falls back to its internal CA and the browser will ask you to trust it.
+
+services:
+  freellmapi:
+    environment:
+      # One proxy in front (Caddy), so the app sees the real client IP and the
+      # setup-code gate keeps working for non-loopback callers.
+      TRUST_PROXY: "1"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      freellmapi:
+        condition: service_healthy
+    environment:
+      FREELMAPI_DOMAIN: ${FREELMAPI_DOMAIN:?set FREELMAPI_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy-data:
+  caddy-config:

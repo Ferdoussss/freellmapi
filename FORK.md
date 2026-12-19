@@ -11,6 +11,11 @@ how to keep the fork healthy.
   `ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/freellmapi` instead of using `github.repository_owner`
   directly.
 - **CI can be started manually.** `.github/workflows/ci.yml` keeps `workflow_dispatch`.
+- **The compose image is selectable.** `docker-compose.yml` reads
+  `${FREELMAPI_IMAGE:-ghcr.io/tashfeenahmed/freellmapi:latest}`, so the fork image
+  (`ghcr.io/ferdoussss/freellmapi:main`) can be used without editing the file.
+- **HTTPS front door and production guide.** `docker-compose.caddy.yml`,
+  `docker/Caddyfile`, and [DEPLOYMENT.md](DEPLOYMENT.md).
 
 Everything else tracks upstream `main`.
 
