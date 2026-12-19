@@ -29,6 +29,7 @@ DROPBOX_BACKUP_DIR="${DROPBOX_BACKUP_DIR:-/Apps/FreeLLMAPI-Backups}"
 DROPBOX_API_BASE="${DROPBOX_API_BASE:-https://api.dropboxapi.com}"
 DROPBOX_CONTENT_BASE="${DROPBOX_CONTENT_BASE:-https://content.dropboxapi.com}"
 BACKUP_MODE="${BACKUP_MODE:-auto}"   # auto | dropbox | local
+DB_PATH_IN_CONTAINER="${DB_PATH_IN_CONTAINER:-/app/server/data/freeapi.db}"
 
 WEEKLY=0
 DRY_RUN=0
@@ -115,9 +116,9 @@ dump_database() {
   local cid
   cid="$(docker compose -f "$COMPOSE_FILE" ps -q "$SERVICE")"
   [ -n "$cid" ] || fail "container for service '$SERVICE' is not running."
-  docker compose -f "$COMPOSE_FILE" exec -T "$SERVICE" node -e '
+  docker compose -f "$COMPOSE_FILE" exec -T -e DB_PATH_IN_CONTAINER="$DB_PATH_IN_CONTAINER" "$SERVICE" node -e '
     const Database = require("better-sqlite3");
-    const db = new Database("/app/server/data/freeapi.db", { readonly: true });
+    const db = new Database(process.env.DB_PATH_IN_CONTAINER, { readonly: true });
     db.backup("/tmp/freeapi-backup.db")
       .then(() => { db.close(); console.log("backup-ok"); })
       .catch((e) => { console.error(e.message); process.exit(1); });

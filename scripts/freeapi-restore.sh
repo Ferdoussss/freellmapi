@@ -29,6 +29,7 @@ DROPBOX_BACKUP_DIR="${DROPBOX_BACKUP_DIR:-/Apps/FreeLLMAPI-Backups}"
 DROPBOX_API_BASE="${DROPBOX_API_BASE:-https://api.dropboxapi.com}"
 DROPBOX_CONTENT_BASE="${DROPBOX_CONTENT_BASE:-https://content.dropboxapi.com}"
 RESTORE_DIR="${RESTORE_DIR:-$HOME/freellmapi-restore}"
+APP_PORT="${PORT:-3001}"
 
 MODE=""
 NAME=""
@@ -191,7 +192,7 @@ promote() {
 
   local ok=0
   for _ in $(seq 1 45); do
-    if curl -fsS --max-time 3 http://127.0.0.1:3001/api/ping >/dev/null 2>&1; then ok=1; break; fi
+    if curl -fsS --max-time 3 "http://127.0.0.1:$APP_PORT/api/ping" >/dev/null 2>&1; then ok=1; break; fi
     sleep 2
   done
   if [ "$ok" = "1" ]; then
