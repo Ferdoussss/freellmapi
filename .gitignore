@@ -28,3 +28,7 @@ monetization/
 
 # Personal Claude Code settings (see CONTRIBUTING.md)
 .claude/settings.local.json
+
+# Encrypted backups and snapshots (keep them out of git)
+backups/
+*.tar.gz.enc

@@ -1,6 +1,9 @@
 # Deployment guide
 
-This is the fork's production guide. It assumes Docker Compose, one machine you
+This is the fork's production guide. For a free, phone-only setup see
+[FREE_DEPLOYMENT.md](FREE_DEPLOYMENT.md); for backups and recovery see
+[DROPBOX_BACKUP_GUIDE.md](DROPBOX_BACKUP_GUIDE.md) and
+[RESTORE_GUIDE.md](RESTORE_GUIDE.md). It assumes Docker Compose, one machine you
 control, and a single user. Upstream's reference material lives in
 [docs/en/install/01-install.md](docs/en/install/01-install.md) and
 [docs/en/env/01-variables.md](docs/en/env/01-variables.md); this file only covers
