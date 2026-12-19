@@ -4,7 +4,8 @@ import path from 'path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'url';
 import { runMigrationsSync } from './migrate/runner.js';
-import { initEncryptionKey, isEncryptionKeyInitialized } from '../lib/crypto.js';
+import { applyModelPricing } from './model-pricing.js';
+import { initEncryptionKey, isEncryptionKeyInitialized, probeStoredSecrets } from '../lib/crypto.js';
 import { restrictAllToOwner, restrictDirToOwner } from '../lib/file-permissions.js';
 import { nodeSqliteFactory } from './node-sqlite.js';
 import type { Db, DbFactory } from './types.js';
@@ -28,17 +29,33 @@ export function getDefaultDbPath(): string {
   return process.env.FREEAPI_DB_PATH?.trim() || DB_PATH;
 }
 
-/** Default factory: opens a better-sqlite3 connection at the given path. */
-function betterSqliteFactory(resolvedPath: string): Db {
-  let BetterSqlite: new (path: string) => unknown;
+/**
+ * better-sqlite3's constructor. It is an optional dependency, so npm install
+ * finishes without it when its native build fails. Its native addon loads later,
+ * when the first connection opens, so an addon error is not handled here.
+ */
+export function loadBetterSqlite(
+  load: () => unknown = () => runtimeRequire('better-sqlite3'),
+): new (path: string) => unknown {
   try {
-    BetterSqlite = runtimeRequire('better-sqlite3') as new (path: string) => unknown;
+    return load() as new (path: string) => unknown;
   } catch (cause) {
+    const error = cause as NodeJS.ErrnoException;
+    const missing = error?.code === 'MODULE_NOT_FOUND'
+      && String(error.message).startsWith("Cannot find module 'better-sqlite3'");
     throw new Error(
-      'better-sqlite3 is not installed. Reinstall dependencies, or use Node.js 22.13+ on Android/Termux.',
+      missing
+        ? 'better-sqlite3 is not installed. It is an optional dependency, so npm install skips it '
+          + 'when its native build fails, for example on a Node.js version with no prebuilt binary.'
+        : `better-sqlite3 could not be loaded: ${error instanceof Error ? error.message : String(cause)}`,
       { cause },
     );
   }
+}
+
+/** Default factory: opens a better-sqlite3 connection at the given path. */
+function betterSqliteFactory(resolvedPath: string): Db {
+  const BetterSqlite = loadBetterSqlite();
   return new BetterSqlite(resolvedPath) as Db;
 }
 
@@ -79,7 +96,17 @@ export function connectDb(
   }
 
   db = factory(resolvedPath);
-  if (!isMemory) db.pragma('journal_mode = WAL');
+  if (!isMemory) {
+    const walResult = db.pragma('journal_mode = WAL') as unknown;
+    const journalMode = Array.isArray(walResult)
+      ? (walResult[0] as { journal_mode?: unknown } | undefined)?.journal_mode
+      : walResult;
+    // Safe with WAL (no corruption risk; only the last commits can be lost on
+    // power failure) and avoids an fsync per commit on the hot path. Skipped
+    // when WAL did not take effect (some network mounts), where NORMAL with a
+    // rollback journal carries a small corruption risk.
+    if (String(journalMode).toLowerCase() === 'wal') db.pragma('synchronous = NORMAL');
+  }
   db.pragma('foreign_keys = ON');
   // The dashboard and the proxy hot path write concurrently; without a busy
   // timeout the loser of a write race gets SQLITE_BUSY immediately and the
@@ -199,6 +226,9 @@ export function initDb(
   opts?: { ensureDir?: boolean; factory?: DbFactory },
 ): Db {
   const db = connectDb(dbPath, opts);
+  // No tables yet means this is a brand-new install (#1870: no-key providers
+  // are switched on by default for new installs only).
+  const freshDatabase = !db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='migrations'").get();
 
   if (process.env.NODE_ENV !== 'development') {
     runMigrationsSync(db, 'up');
@@ -217,9 +247,43 @@ export function initDb(
     }
   }
 
+  // Re-apply the paid-equivalent price map (analytics "Est. savings") on every
+  // boot, so a release that changes the map reaches existing installs. The
+  // legacy baseline migration applies it once; without this, later map changes
+  // never landed (#2243). It only writes rows the map lists, and nothing else
+  // writes these columns (no dashboard edit, no catalog-sync field).
+  applyModelPricing(db);
+
   if (!isEncryptionKeyInitialized()) initEncryptionKey(db);
+  // Recorded once; later boots keep the first answer. Read by
+  // services/keyless-defaults.ts ('pending' = new install, not yet applied).
+  db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
+    .run('keyless_defaults', freshDatabase ? 'pending' : 'skip');
+
+  keyStoreDecryptable = probeStoredSecrets(db);
+  if (keyStoreDecryptable === false) {
+    console.error(
+      '[crypto] The loaded encryption key cannot decrypt the provider keys in this database. ' +
+      'Every request will fail with "Unsupported state or unable to authenticate data" and nothing ' +
+      'will route until this is fixed. The database and the key file (.encryption-key next to it, ' +
+      'or ENCRYPTION_KEY) came from different installs — restore the key that belongs to this ' +
+      'database, then restart.',
+    );
+  }
 
   return db;
+}
+
+let keyStoreDecryptable: boolean | null = null;
+
+/**
+ * Result of the boot-time probe: true when the key opens stored secrets, false
+ * when it does not, null when the database holds no secret to check. Read by the
+ * health and status endpoints so a key mismatch is visible instead of surfacing
+ * as one failing provider after another.
+ */
+export function isKeyStoreDecryptable(): boolean | null {
+  return keyStoreDecryptable;
 }
 
 export function getUnifiedApiKey(): string {

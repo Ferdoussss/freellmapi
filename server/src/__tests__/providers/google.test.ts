@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GoogleProvider } from '../../providers/google.js';
-import { isStreamTruncatedError } from '../../lib/error-classify.js';
+import { isStreamTruncatedError, isKeyAuthError } from '../../lib/error-classify.js';
 
 describe('GoogleProvider', () => {
   let provider: GoogleProvider;
@@ -67,6 +67,107 @@ describe('GoogleProvider', () => {
     const parts = body.contents[0].parts;
     expect(parts).toContainEqual({ text: 'what is this?' });
     expect(parts).toContainEqual({ inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgo=' } });
+  });
+
+  // #1881: caller-supplied image URLs get the custom-provider address policy,
+  // on the first URL and on every redirect hop.
+  describe('image URL fetches (#1881)', () => {
+    const geminiOk = () => new Response(JSON.stringify({
+      candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+      usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const png = () => new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'content-type': 'image/png' } });
+    const redirect = (to: string) => new Response(null, { status: 302, headers: { location: to } });
+
+    async function send(url: string, fetchImpl: (u: string) => Response) {
+      const seen: string[] = [];
+      const spy = vi.spyOn(global, 'fetch').mockImplementation(async (input: any) => {
+        const u = String(input);
+        if (u.includes('generativelanguage.googleapis.com')) return geminiOk();
+        seen.push(u);
+        return fetchImpl(u);
+      });
+      await provider.chatCompletion('test-key', [
+        { role: 'user', content: [
+          { type: 'text', text: 'what is this?' },
+          { type: 'image_url', image_url: { url } },
+        ] as any },
+      ], 'gemini-2.5-flash');
+      const geminiCall = spy.mock.calls.find(c => String(c[0]).includes('generativelanguage.googleapis.com'))!;
+      const parts = JSON.parse((geminiCall[1] as any).body).contents[0].parts;
+      return { seen, parts };
+    }
+
+    it('never requests a metadata address and skips the image', async () => {
+      const { seen, parts } = await send('http://169.254.169.254/latest/meta-data/', png);
+      expect(seen).toEqual([]);
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    it('does not follow a redirect from a public host to a metadata address', async () => {
+      const { seen, parts } = await send('http://203.0.113.5/cat.png', (u) =>
+        u.startsWith('http://203.0.113.5') ? redirect('http://169.254.169.254/latest/meta-data/') : png());
+      expect(seen).toEqual(['http://203.0.113.5/cat.png']);
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    it('asks fetch not to follow redirects itself', async () => {
+      const spy = vi.spyOn(global, 'fetch');
+      await send('http://203.0.113.5/cat.png', png);
+      const imageCall = spy.mock.calls.find(c => String(c[0]) === 'http://203.0.113.5/cat.png')!;
+      expect((imageCall[1] as any).redirect).toBe('manual');
+    });
+
+    it('follows a redirect to another public host and inlines the image', async () => {
+      const { seen, parts } = await send('http://203.0.113.5/cat.png', (u) =>
+        u.startsWith('http://203.0.113.5') ? redirect('http://198.51.100.7/cdn/cat.png') : png());
+      expect(seen).toEqual(['http://203.0.113.5/cat.png', 'http://198.51.100.7/cdn/cat.png']);
+      expect(parts).toContainEqual({ inlineData: { mimeType: 'image/png', data: Buffer.from([1, 2, 3]).toString('base64') } });
+    });
+
+    it('gives up after too many redirects', async () => {
+      let n = 0;
+      const { seen, parts } = await send('http://203.0.113.5/a', () => redirect(`http://203.0.113.5/r${++n}`));
+      expect(seen.length).toBe(4);
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    it('skips an image whose declared size is over the cap without reading it', async () => {
+      const { parts } = await send('http://203.0.113.5/huge.png', () =>
+        new Response(new Uint8Array([1]), { status: 200, headers: { 'content-type': 'image/png', 'content-length': String(9 * 1024 * 1024) } }));
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+    });
+
+    // A chunked body has no content-length: the cap must apply while reading (#2270).
+    function chunked(total: number) {
+      const chunk = new Uint8Array(1024 * 1024).fill(7);
+      const state = { pulled: 0, cancelled: false };
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (state.pulled >= total) { controller.close(); return; }
+          const part = chunk.subarray(0, Math.min(chunk.length, total - state.pulled));
+          state.pulled += part.length;
+          controller.enqueue(part);
+        },
+        cancel() { state.cancelled = true; },
+      }, { highWaterMark: 0 });
+      return { state, response: () => new Response(body, { status: 200, headers: { 'content-type': 'image/png' } }) };
+    }
+
+    it('stops reading a chunked image with no content-length once it passes the cap', async () => {
+      const stream = chunked(64 * 1024 * 1024);
+      const { parts } = await send('http://203.0.113.5/endless.png', stream.response);
+      expect(parts.some((p: any) => p.inlineData)).toBe(false);
+      expect(stream.state.cancelled).toBe(true);
+      expect(stream.state.pulled).toBeLessThanOrEqual(10 * 1024 * 1024);
+    });
+
+    it('still inlines a chunked image under the cap', async () => {
+      const stream = chunked(3 * 1024 * 1024 + 5);
+      const { parts } = await send('http://203.0.113.5/ok.png', stream.response);
+      const inline = parts.find((p: any) => p.inlineData);
+      expect(Buffer.from(inline.inlineData.data, 'base64').length).toBe(3 * 1024 * 1024 + 5);
+    });
   });
 
   it('should throw on API error', async () => {
@@ -156,6 +257,81 @@ describe('GoogleProvider', () => {
       }),
     } as any);
     await expect(provider.validateKey('region-blocked-key')).rejects.toThrow(/inconclusive/i);
+  });
+
+  // Issue #2351: API keys with non-ASCII characters (e.g. ellipsis U+2026 at index 957)
+  // cause Undici ByteString errors when setting the x-goog-api-key header.
+  // The fix validates API keys early and throws a descriptive error before the fetch call.
+  it('throws descriptive error for API keys with non-ASCII characters (ellipsis U+2026 at index 957)', async () => {
+    // Create an API key with ellipsis character (U+2026) at index 957
+    const baseKey = 'AIzaSyA'; // 8 chars
+    const padding = 'x'.repeat(949); // 949 chars to reach index 957
+    const ellipsis = '\u2026'; // U+2026 (ellipsis character, value 8230)
+    const keyWithEllipsis = baseKey + padding + ellipsis + 'rest';
+
+    // Test chatCompletion throws before making a fetch call
+    const chatErr = await provider.chatCompletion(keyWithEllipsis, [{ role: 'user', content: 'Hi' }], 'gemini-2.5-pro')
+      .catch(e => e);
+    expect(chatErr).toBeDefined();
+    expect(chatErr.message).toMatch(/Invalid API key: contains non-ASCII character at index 956/);
+    expect(isKeyAuthError(chatErr)).toBe(true);
+
+    // Test streamChatCompletion throws before making a fetch call
+    const streamGen = provider.streamChatCompletion(keyWithEllipsis, [{ role: 'user', content: 'Hi' }], 'gemini-2.5-pro');
+    const streamErr = await streamGen.next().catch(e => e);
+    expect(streamErr).toBeDefined();
+    expect(streamErr.message).toMatch(/Invalid API key: contains non-ASCII character at index 956/);
+    expect(isKeyAuthError(streamErr)).toBe(true);
+
+    // Test validateKey returns { valid: false, error: ... } instead of throwing
+    const validationResult = await provider.validateKey(keyWithEllipsis);
+    expect(validationResult).toEqual({
+      valid: false,
+      error: expect.stringMatching(/Invalid API key: contains non-ASCII character at index 956/),
+    });
+  });
+
+  // Issue #2351: API keys with control characters (e.g. U+000A newline, U+007F DEL)
+  it('throws descriptive error for API keys with control characters and DEL', async () => {
+    // Test control character: newline U+000A at index 4
+    const keyWithControl = 'AIza\nSyA'; // newline at index 4
+    const chatErr = await provider.chatCompletion(keyWithControl, [{ role: 'user', content: 'Hi' }], 'gemini-2.5-pro')
+      .catch(e => e);
+    expect(chatErr).toBeDefined();
+    expect(chatErr.message).toMatch(/Invalid API key: contains control character at index 4 \(U\+000A\)/);
+    expect(isKeyAuthError(chatErr)).toBe(true);
+
+    const streamGen = provider.streamChatCompletion(keyWithControl, [{ role: 'user', content: 'Hi' }], 'gemini-2.5-pro');
+    const streamErr = await streamGen.next().catch(e => e);
+    expect(streamErr).toBeDefined();
+    expect(streamErr.message).toMatch(/Invalid API key: contains control character at index 4 \(U\+000A\)/);
+    expect(isKeyAuthError(streamErr)).toBe(true);
+
+    const validationResult = await provider.validateKey(keyWithControl);
+    expect(validationResult).toEqual({
+      valid: false,
+      error: expect.stringMatching(/contains control character at index 4/),
+    });
+
+    // Test DEL: U+007F at index 4
+    const keyWithDel = 'AIza\x7fSyA'; // DEL at index 4
+    const chatErrDel = await provider.chatCompletion(keyWithDel, [{ role: 'user', content: 'Hi' }], 'gemini-2.5-pro')
+      .catch(e => e);
+    expect(chatErrDel).toBeDefined();
+    expect(chatErrDel.message).toMatch(/Invalid API key: contains control character at index 4 \(U\+007F\)/);
+    expect(isKeyAuthError(chatErrDel)).toBe(true);
+
+    const streamGenDel = provider.streamChatCompletion(keyWithDel, [{ role: 'user', content: 'Hi' }], 'gemini-2.5-pro');
+    const streamErrDel = await streamGenDel.next().catch(e => e);
+    expect(streamErrDel).toBeDefined();
+    expect(streamErrDel.message).toMatch(/Invalid API key: contains control character at index 4 \(U\+007F\)/);
+    expect(isKeyAuthError(streamErrDel)).toBe(true);
+
+    const validationResultDel = await provider.validateKey(keyWithDel);
+    expect(validationResultDel).toEqual({
+      valid: false,
+      error: expect.stringMatching(/contains control character at index 4/),
+    });
   });
 
   it('should translate system messages to systemInstruction', async () => {

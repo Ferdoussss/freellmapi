@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
 import { Button, buttonVariants } from '@/components/ui/button'
@@ -17,8 +17,8 @@ import {
   DropdownMenuItem,
   DropdownMenuCheckboxItem,
 } from '@/components/ui/dropdown-menu'
-import { ChevronDown, CircleAlert, Copy, ExternalLink, FlaskConical, Info, KeyRound, Layers, ListFilter, ListPlus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, Zap } from 'lucide-react'
-import type { ApiKey, ApiKeyModel } from '../../../../shared/types'
+import { Check, ChevronDown, Copy, ExternalLink, FlaskConical, KeyRound, Layers, Link2, ListFilter, ListPlus, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Sparkles, Trash2, Zap } from 'lucide-react'
+import type { ApiKey, ApiKeyModel, Platform } from '../../../../shared/types'
 import { formatSqliteUtcToLocalTime } from '@/lib/utils'
 import { useI18n } from '@/i18n'
 import { toast } from '@/lib/toast'
@@ -34,6 +34,9 @@ import {
   statusLabelKey,
 } from './shared'
 import { balanceByKey } from './quota-balance'
+import { ApinexCheckinNotice } from './apinex-checkin-notice'
+import { KeyCheckNotice } from './key-check-notice'
+import { noAutoCheckHintKey } from './key-check-hint'
 import type { HealthData } from './shared'
 import { DiscoverModelsDialog } from './discover-models-dialog'
 import { AddEndpointKeyDialog } from './add-endpoint-key-dialog'
@@ -44,7 +47,8 @@ import { ModelScopeDialog } from './model-scope-dialog'
 import { TestModelsDialog } from './test-models-dialog'
 import { AddModelDialog } from './add-model-dialog'
 import { groupHandle } from '@/lib/endpoint-groups'
-import { SEARCH_PROVIDERS, isSearchPlatform } from '@/lib/search'
+import { invalidateSearchQueries, SEARCH_PROVIDERS, isSearchPlatform } from '@/lib/search'
+import { formatPauseReturnTime, keyPausedUntil } from '@/lib/paused-keys'
 
 type StatusFilter = 'all' | 'healthy' | 'issues' | 'disabled'
 
@@ -77,7 +81,7 @@ const METRIC_LABEL_KEY = {
 // The Providers tab body: a filter toolbar over a list of collapsible provider
 // groups. Owns the keys/health/proxy queries and every per-key mutation so
 // KeysPage stays a thin shell. `onAddKey` opens the shared Add key dialog.
-export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
+export function ProviderList({ onAddKey }: { onAddKey: (platform?: Platform) => void }) {
   const { t, locale } = useI18n()
   const queryClient = useQueryClient()
 
@@ -99,6 +103,12 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
   // Key whose plaintext the operator asked to copy; re-authentication happens
   // in the dialog, not here (#705).
   const [copyKey, setCopyKey] = useState<{ id: number; maskedKey: string } | null>(null)
+  // Key whose API request URL was just copied — shows brief check feedback (#2020).
+  const [copiedUrlKeyId, setCopiedUrlKeyId] = useState<number | null>(null)
+  const copiedUrlTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => {
+    if (copiedUrlTimer.current) clearTimeout(copiedUrlTimer.current)
+  }, [])
   // Key whose model scope is being edited (#657).
   const [scopeKeyId, setScopeKeyId] = useState<number | null>(null)
   // Re-open the post-add model picker against the current catalog (#657).
@@ -135,7 +145,9 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
     mutationFn: (id: number) => apiFetch(`/api/keys/${id}`, { method: 'DELETE' }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['keys'] })
+      invalidateSearchQueries(queryClient)
       queryClient.invalidateQueries({ queryKey: ['health'] })
+      queryClient.invalidateQueries({ queryKey: ['fallback'] })
       // Deleting the last key of a platform flips it back to unconfigured in
       // the checklist strip.
       queryClient.invalidateQueries({ queryKey: ['keys-providers'] })
@@ -146,6 +158,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
     mutationFn: (model: ApiKeyModel) => apiFetch(customModelDeletePath(model), { method: 'DELETE' }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['keys'] })
+      invalidateSearchQueries(queryClient)
       queryClient.invalidateQueries({ queryKey: ['health'] })
       queryClient.invalidateQueries({ queryKey: ['fallback'] })
       queryClient.invalidateQueries({ queryKey: ['models'] })
@@ -154,14 +167,27 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
     },
   })
 
+  // Operator-controlled recovery after APINex daily website visit.
+  // Only APINex check-in cooldowns are cleared; actual quotas remain enforced.
+  const resumeCheckinKey = useMutation({
+    mutationFn: (keyId: number) => apiFetch<{ cleared: number }>(`/api/keys/${keyId}/cooldowns/checkin`, { method: 'DELETE' }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['keys'] })
+      invalidateSearchQueries(queryClient)
+      queryClient.invalidateQueries({ queryKey: ['health'] })
+    },
+  })
+
   const checkKey = useMutation({
     mutationFn: (keyId: number) => apiFetch(`/api/health/check/${keyId}`, { method: 'POST' }),
     onSuccess: (_data, keyId) => {
       // #1459: the server sends no probe for these keys, so say why instead
       // of letting the button look broken.
-      if (keys.find(k => k.id === keyId)?.autoHealthCheck === false) toast.info(t('keys.noAutoCheckHint'))
+      const checked = keys.find(k => k.id === keyId)
+      if (checked?.autoHealthCheck === false) toast.info(t(noAutoCheckHintKey(checked.keyCheckUnavailable)))
       queryClient.invalidateQueries({ queryKey: ['health'] })
       queryClient.invalidateQueries({ queryKey: ['keys'] })
+      invalidateSearchQueries(queryClient)
     },
   })
 
@@ -181,7 +207,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
         body: JSON.stringify({ keyId }),
       }),
     onSuccess: (data) => {
-      for (const key of ['keys', 'health', 'fallback']) {
+      for (const key of ['keys', 'health', 'fallback', 'search-engines', 'search-status']) {
         queryClient.invalidateQueries({ queryKey: [key] })
       }
       queryClient.invalidateQueries({ queryKey: ['fallback', 'routing'] })
@@ -209,6 +235,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['keys'] })
+      invalidateSearchQueries(queryClient)
       queryClient.invalidateQueries({ queryKey: ['health'] })
       queryClient.invalidateQueries({ queryKey: ['fallback'] })
     },
@@ -220,6 +247,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
       apiFetch(`/api/keys/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled }) }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['keys'] })
+      invalidateSearchQueries(queryClient)
       queryClient.invalidateQueries({ queryKey: ['health'] })
       queryClient.invalidateQueries({ queryKey: ['fallback'] })
     },
@@ -250,6 +278,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
       }
     },
     onSuccess: ({ action, done, failed }) => {
+      invalidateSearchQueries(queryClient)
       for (const key of ['keys', 'health', 'fallback']) {
         queryClient.invalidateQueries({ queryKey: [key] })
       }
@@ -279,6 +308,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
       }
     },
     onSuccess: ({ done, failed }) => {
+      invalidateSearchQueries(queryClient)
       for (const key of ['keys', 'health', 'fallback', 'models', 'embeddings', 'media']) {
         queryClient.invalidateQueries({ queryKey: [key] })
       }
@@ -303,6 +333,19 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
     void copyText(handle).then(ok => {
       if (ok) toast.success(t('keys.groupHandleCopied', { handle }))
       else toast.error(t('keys.groupHandleCopyFailed'))
+    })
+  }
+
+  function copyApiUrl(keyId: number, url: string) {
+    void copyText(url).then(ok => {
+      if (!ok) {
+        toast.error(t('common.copyFailed'))
+        return
+      }
+      toast.success(t('setup.copiedUrl'))
+      setCopiedUrlKeyId(keyId)
+      if (copiedUrlTimer.current) clearTimeout(copiedUrlTimer.current)
+      copiedUrlTimer.current = setTimeout(() => setCopiedUrlKeyId(null), 1500)
     })
   }
 
@@ -364,30 +407,32 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
 
   const q = search.trim().toLowerCase()
 
-  function matchStatus(group: (typeof grouped)[number]): boolean {
-    const enabled = group.keys.some(k => k.enabled)
-    const hasIssue = group.keys.some(k => isIssue(statusOf(k)))
+  // Same idea as the search below: narrow the keys inside a group, rather
+  // than keeping every key once the group matches (#1907). "all" is a no-op.
+  function keyMatchesStatus(key: ApiKey): boolean {
     switch (statusFilter) {
-      case 'healthy': return enabled && !hasIssue
-      case 'issues': return hasIssue
-      case 'disabled': return !enabled
+      case 'healthy': return key.enabled && !isIssue(statusOf(key))
+      case 'issues': return isIssue(statusOf(key))
+      case 'disabled': return !key.enabled
       default: return true
     }
   }
 
   // Search narrows either whole groups (label match) or the keys within them
-  // (label / masked-key / endpoint-URL match); the status filter then trims
-  // the result set. The baseUrl term is #1056's lesson applied here: a custom
-  // row renders "api.unorouter.com" on screen, so searching that host must
-  // find the row the same way the fallback table's search does.
+  // (label / masked-key / endpoint-URL match); the status filter then narrows
+  // those keys the same way. The baseUrl term is #1056's lesson applied here:
+  // a custom row renders "api.unorouter.com" on screen, so searching that host
+  // must find the row the same way the fallback table's search does.
   const visibleGroups = grouped
     .map(group => {
-      if (!q) return group
-      if (group.label.toLowerCase().includes(q)) return group
-      const matchingKeys = group.keys.filter(k => keyMatchesQuery(k, q))
-      return { ...group, keys: matchingKeys }
+      let keys = group.keys
+      if (q && !group.label.toLowerCase().includes(q)) {
+        keys = keys.filter(k => keyMatchesQuery(k, q))
+      }
+      if (statusFilter !== 'all') keys = keys.filter(keyMatchesStatus)
+      return keys === group.keys ? group : { ...group, keys }
     })
-    .filter(group => group.keys.length > 0 && matchStatus(group))
+    .filter(group => group.keys.length > 0)
 
   function isGroupExpanded(group: (typeof grouped)[number]): boolean {
     if (q) return true // an active search auto-expands every matching group
@@ -413,7 +458,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
         icon={KeyRound}
         title={t('keys.noProviderKeys')}
         action={
-          <Button size="sm" onClick={onAddKey}>
+          <Button size="sm" onClick={() => onAddKey()}>
             <Plus className="size-3.5" />
             {t('keys.addKey')}
           </Button>
@@ -461,7 +506,8 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
             // a Keys page without any reads exactly as it always has.
             const showSections = visibleGroups.some(g => g.search)
             const sectionStart = showSections && (i === 0 || !!visibleGroups[i - 1].search !== !!group.search)
-            const healthyCount = group.keys.filter(k => statusOf(k) === 'healthy').length
+            const pausedCount = group.keys.filter(k => keyPausedUntil(k) !== null).length
+            const healthyCount = group.keys.filter(k => statusOf(k) === 'healthy' && keyPausedUntil(k) === null).length
             const issueCount = group.keys.filter(k => isIssue(statusOf(k))).length
             // #787: once a selection exists in this group the checkboxes stay
             // visible, so the rest of the selection can be built without hunting.
@@ -511,6 +557,12 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                           {t('keys.summaryHealthy', { count: healthyCount })}
                         </span>
                       )}
+                      {pausedCount > 0 && (
+                        <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                          <span className="size-1.5 rounded-full bg-amber-500" />
+                          {t('pausedKeys.groupPaused', { count: pausedCount })}
+                        </span>
+                      )}
                       {issueCount > 0 && (
                         <span className="inline-flex items-center gap-1">
                           <span className="size-1.5 rounded-full bg-rose-500" />
@@ -527,6 +579,23 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                         <MoreHorizontal />
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end" className="w-52">
+                        <DropdownMenuItem
+                          onClick={() => {
+                            if (group.platform === 'custom') {
+                              const baseUrls = [...new Set(group.keys.map(k => k.baseUrl).filter((u): u is string => Boolean(u)))]
+                              if (baseUrls.length === 1) {
+                                setAddKeyBaseUrl(baseUrls[0])
+                                return
+                              }
+                              onAddKey()
+                              return
+                            }
+                            onAddKey(group.platform as Platform)
+                          }}
+                        >
+                          {t('keys.addAnotherKey')}
+                          <KeyRound className="ml-auto size-3.5" />
+                        </DropdownMenuItem>
                         {/* Test every model this provider serves, one real ping each
                             (custom endpoints test per key from the row instead). */}
                         {group.platform !== 'custom' && !group.search && (
@@ -635,9 +704,13 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                       const hasCustomModels = customModels.length > 0
                       const isExpanded = expandedKeyIds.has(k.id)
                       const isChecking = checkKey.isPending && checkKey.variables === k.id
+                      const checkinRequired = k.platform === 'apinex' && k.cooldowns?.some(c => c.source === 'checkin')
+                      const pausedUntilMs = keyPausedUntil(k)
+                      const pausedUntilLabel = pausedUntilMs !== null ? formatPauseReturnTime(pausedUntilMs) : ''
+                      const apiUrl = k.apiUrl ?? k.baseUrl ?? null
                       return (
                         <div key={k.id} className="bg-card">
-                          <div className="group/krow flex items-center gap-3 px-4 py-3 hover:bg-muted/40 transition-colors">
+                          <div className="group/krow flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-1 px-4 py-3 hover:bg-muted/40 transition-colors">
                             {/* #787: bulk-select checkbox — enabling the row-level
                                 batch bar below. Deliberately secondary: the switch
                                 stays the primary per-key control, and a checkbox on
@@ -673,7 +746,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                               disabled={setKeyEnabled.isPending && setKeyEnabled.variables?.id === k.id}
                               aria-label={t('keys.enable')}
                             />
-                            <span className={`size-1.5 rounded-full flex-shrink-0 ${statusDot[status] ?? statusDot.unknown}`} />
+                            <span className={`size-1.5 rounded-full flex-shrink-0 ${pausedUntilMs !== null ? 'bg-amber-500' : (statusDot[status] ?? statusDot.unknown)}`} />
                             {hasCustomModels && (
                               <Button
                                 type="button"
@@ -702,7 +775,18 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                                 {k.baseUrl}
                               </code>
                             )}
-                            <span className={`text-xs text-muted-foreground ${k.enabled ? '' : 'opacity-50'}`}>{statusLabelKey[status] ? t(statusLabelKey[status]) : status}</span>
+                            {pausedUntilMs !== null ? (
+                              <span
+                                className={`inline-flex items-center rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium tabular-nums text-amber-800 dark:bg-amber-400/15 dark:text-amber-300 ${k.enabled ? '' : 'opacity-50'}`}
+                                data-testid="key-paused-badge"
+                              >
+                                {pausedUntilLabel
+                                  ? t('pausedKeys.keyPausedUntil', { time: pausedUntilLabel })
+                                  : t('pausedKeys.keyPaused')}
+                              </span>
+                            ) : (
+                              <span className={`text-xs text-muted-foreground ${k.enabled ? '' : 'opacity-50'}`}>{statusLabelKey[status] ? t(statusLabelKey[status]) : status}</span>
+                            )}
                             {/* Only a SCOPED key shows anything (#657); an unscoped one stays as it always was. */}
                             {(k.modelScope?.length ?? 0) > 0 && (
                               <Badge
@@ -748,7 +832,7 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                                 </span>
                               </Tooltip>
                             )}
-                            <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/krow:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
+                            <div className="flex w-full flex-wrap justify-end sm:w-auto sm:flex-nowrap items-center gap-0.5 opacity-0 transition-opacity group-hover/krow:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100">
                               <Button
                                 variant="ghost"
                                 size="icon-xs"
@@ -780,6 +864,20 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                                     aria-label={t('keys.copyFullKey')}
                                   >
                                     <Copy className="size-3" />
+                                  </Button>
+                                </Tooltip>
+                              )}
+                              {apiUrl && (
+                                <Tooltip text={copiedUrlKeyId === k.id ? t('setup.copiedUrl') : `${t('setup.copyUrl')}\n${apiUrl}`}>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    onClick={() => copyApiUrl(k.id, apiUrl)}
+                                    aria-label={copiedUrlKeyId === k.id ? t('setup.copiedUrl') : t('setup.copyUrl')}
+                                  >
+                                    {copiedUrlKeyId === k.id
+                                      ? <Check className="size-3 text-emerald-600 dark:text-emerald-400" />
+                                      : <Link2 className="size-3" />}
                                   </Button>
                                 </Tooltip>
                               )}
@@ -893,21 +991,22 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
                               </ConfirmButton>
                             </div>
                           </div>
-                          {k.autoHealthCheck === false && status === 'unknown' && !lastHealthError && (
-                            <div className="flex items-start gap-2 px-4 pb-3 pl-8 text-xs text-muted-foreground" role="status">
-                              <Info className="mt-0.5 size-3.5 flex-shrink-0" />
-                              <span>
-                                {t('keys.noAutoCheckHint')}
-                                {k.modelsAvailable === 0 && <> {t('keys.noModelsYetHint')}</>}
-                              </span>
-                            </div>
+                          {checkinRequired && (
+                            <ApinexCheckinNotice
+                              disabled={resumeCheckinKey.isPending}
+                              resuming={resumeCheckinKey.isPending && resumeCheckinKey.variables === k.id}
+                              onResume={() => resumeCheckinKey.mutate(k.id)}
+                            />
                           )}
-                          {lastHealthError && (
-                            <div className="flex items-start gap-2 px-4 pb-3 pl-8 text-xs text-destructive" role="status">
-                              <CircleAlert className="mt-0.5 size-3.5 flex-shrink-0" />
-                              <span className="break-words" title={lastHealthError}>{lastHealthError}</span>
-                            </div>
-                          )}
+                          {/* #1545: unknown validity on a never-probed provider is grey
+                              information; only a real probe failure is red. */}
+                          <KeyCheckNotice
+                            autoHealthCheck={k.autoHealthCheck}
+                            keyCheckUnavailable={k.keyCheckUnavailable}
+                            status={status}
+                            lastHealthError={lastHealthError}
+                            modelsAvailable={k.modelsAvailable}
+                          />
                           {hasCustomModels && isExpanded && (
                             <div className="border-t bg-muted/20 px-4 py-3 pl-12">
                               {/* #1504: batch bar for the model chips of THIS key —
@@ -1019,6 +1118,10 @@ export function ProviderList({ onAddKey }: { onAddKey: () => void }) {
           platform={testTarget.platform}
           keyId={testTarget.keyId}
           label={testTarget.label}
+          onAddProvider={(platform) => {
+            setTestTarget(null)
+            onAddKey(platform)
+          }}
           onOpenChange={(open) => { if (!open) setTestTarget(null) }}
         />
       )}

@@ -8,7 +8,7 @@ import {
   listDecisionModels,
   setDecisionModelEnabled,
   decisionsAvailable,
-  DECISION_PLATFORMS,
+  DECISION_PLATFORMS, CATALOG_DECISION_PLATFORMS,
 } from '../../services/decision.js';
 import { listAllMediaModels } from '../../services/media.js';
 import { seedDecisionModels } from '../helpers/decision-models.js';
@@ -64,12 +64,35 @@ describe('decision service', () => {
   });
 
   it('has adapters for the supported decision platforms', () => {
-    expect([...DECISION_PLATFORMS].sort()).toEqual(['aisense', 'apinex', 'beatapi', 'blockrun', 'cloudflare', 'halx', 'openrouter']);
+    expect([...DECISION_PLATFORMS].sort()).toEqual(['60db', 'aisense', 'apinex', 'beatapi', 'blockrun', 'classifierdev', 'cloudflare', 'custom', 'google', 'halx', 'kilo', 'meganova', 'munito', 'nutrient', 'nyckel', 'openrouter', 'silvr', 'tanod']);
+    // Custom endpoints are user-registered (#1777): the catalog never adds or prunes them.
+    expect([...CATALOG_DECISION_PLATFORMS].sort()).toEqual(['60db', 'aisense', 'apinex', 'beatapi', 'blockrun', 'classifierdev', 'cloudflare', 'google', 'halx', 'kilo', 'meganova', 'munito', 'nutrient', 'nyckel', 'openrouter', 'silvr', 'tanod']);
   });
 
   function seed(platform: string, model: string) {
     getDb().prepare("INSERT INTO media_models (platform,model_id,display_name,modality,priority,enabled,quota_label) VALUES (?,?,?,'decision',20,1,'free')").run(platform, model, model);
   }
+
+  it.each([
+    ['openrouter', 'scaledown/toolcall:free'],
+    ['openrouter', 'scaledown/toolcall-fast:free'],
+    ['kilo', 'scaledown/toolcall:free'],
+    ['kilo', 'scaledown/toolcall-fast:free'],
+  ] as const)('validates a free tool selection on %s %s and never runs the tool', async (platform, model) => {
+    seed(platform,model); addKey(platform);
+    const response=(name:string,cost:number)=>json({model,usage:{cost},choices:[{message:{tool_calls:[{type:'function',function:{name,arguments:'{}'}}]}}]});
+    const fn=mockFetch(()=>response('option_1',0));
+    const result=await runDecision(REQUEST,{model});
+    expect(result.answers.tier).toEqual({type:'choice',choice:'code'});
+    const call=calls(fn)[0];
+    expect(bodyOf(call).tool_choice).toBe('required');
+    expect(new Headers(call[1].headers).has('Authorization')).toBe(platform==='openrouter');
+    if(platform==='openrouter')expect(bodyOf(call).provider.max_price).toEqual({prompt:0,completion:0});
+    for (const [name,cost] of [['unknown',0],['option_1',1]] as const) {
+      mockFetch(()=>response(name,cost));
+      await expect(runDecision(REQUEST,{model})).rejects.toThrow();
+    }
+  });
 
   it('maps HAL-X questions and never transmits a saved credential', async () => {
     seed('halx', 'THX-01'); addKey('halx', 'no-key');
@@ -91,6 +114,46 @@ describe('decision service', () => {
     expect(calls(fn)[0][0]).toBe('https://aisenseapi.com/services/v1/decide');
     expect(bodyOf(calls(fn)[0])).toEqual({ model, state: { message: REQUEST.state }, questions: REQUEST.questions });
     expect(calls(fn)[0][1].headers).toEqual({ 'Content-Type': 'application/json' });
+  });
+
+  it.each(['gemini-decision-1', 'gemini-decision-2'])('routes %s only to the Google decision endpoint', async model => {
+    seed('google', model); addKey('google');
+    const fn = mockFetch(() => json({ answers: ANSWERS, usage: { total_input_tokens: 10, total_output_tokens: 0 } }));
+    expect((await runDecision(REQUEST, { model })).answers).toEqual(ANSWERS);
+    expect(calls(fn)[0][0]).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
+    expect(bodyOf(calls(fn)[0])).toEqual({ model, input: REQUEST.state, questions: REQUEST.questions });
+  });
+
+  it('checks the 60db Free plan before sending a decision and rejects substituted answers', async () => {
+    const model = '60db-judge-model-v1';
+    seed('60db', model); addKey('60db');
+    const fn = mockFetch(url => url.endsWith('/billing/current-plan')
+      ? json({ data: { plan: { slug: 'free' }, credits: { remaining_credits: 11 } } })
+      : json({ model: 'other', answers: ANSWERS }));
+    await expect(runDecision(REQUEST, { model })).rejects.toMatchObject({ status: 502 });
+    expect(calls(fn)[1][0]).toBe('https://api.60db.ai/v1/systemone');
+    expect(bodyOf(calls(fn)[1])).toEqual({ model, ...REQUEST });
+  });
+
+  it('uses anonymous classifier.dev with training disabled and checks the resolved Jev identity', async () => {
+    seed('classifierdev', 'jev-latest'); addKey('classifierdev', 'do-not-forward');
+    const fn = mockFetch(() => json({ model: 'jev-1.13.0', answers: ANSWERS, usage: { input_tokens: 42 } }));
+    const result = await runDecision(REQUEST, { model: 'jev-latest' });
+    expect(result).toMatchObject({ modelVersion: 'jev-1.13.0', provider: 'classifierdev', answers: ANSWERS });
+    const [url, init] = calls(fn)[0];
+    expect(url).toBe('https://classifier.dev/v1/systemone');
+    expect(init.headers).toEqual({ 'Content-Type': 'application/json', 'X-Classifier-Share-Data': 'false' });
+    expect(init.redirect).toBe('error');
+    expect(bodyOf(calls(fn)[0])).toEqual({ model: 'jev-latest', state: REQUEST.state, questions: REQUEST.questions, share_data: false });
+  });
+
+  it.each([
+    { model: 'jev-omni', answers: ANSWERS },
+    { model: 'jev-1.13.0', answers: {} },
+  ])('rejects substituted or incomplete classifier.dev responses', async response => {
+    seed('classifierdev', 'jev-latest'); addKey('classifierdev', 'no-key');
+    mockFetch(() => json(response));
+    await expect(runDecision(REQUEST, { model: 'jev-latest' })).rejects.toMatchObject({ status: 502 });
   });
 
   it('rejects substituted and missing keyless decision answers', async () => {

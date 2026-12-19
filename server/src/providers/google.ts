@@ -10,14 +10,46 @@ import type {
 import { BaseProvider, providerHttpError, type CompletionOptions, type KeyValidationResult } from './base.js';
 import { contentToString } from '../lib/content.js';
 import { proxyFetch } from '../lib/proxy.js';
+import { assessProviderUrl } from '../lib/url-guard.js';
 import { recordQuotaObservationsFromResponse, type QuotaObservationContext } from '../services/provider-quota.js';
-import { providerTimeoutMs, streamStallTimeoutMs } from '../lib/provider-timeout.js';
+import { providerTimeoutMs } from '../lib/provider-timeout.js';
 import { sanitizeForGemini } from '../lib/gemini-wire.js';
 import { resolveMaxTokens } from '../lib/sampling-params.js';
+import { fitGeminiThinkingBudget } from '../lib/gemini-thinking.js';
 
 export { sanitizeForGemini } from '../lib/gemini-wire.js';
 
 const API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+
+/**
+ * Validate that an API key contains only printable ASCII characters valid for HTTP headers.
+ * Google API keys must be valid ByteString values for the x-goog-api-key header.
+ * Returns an error message string if the key contains non-printable ASCII characters (e.g. control characters, DEL, or non-ASCII like ellipsis U+2026),
+ * or null if the key is valid printable ASCII.
+ */
+export function apiKeyAsciiError(apiKey: string): string | null {
+  for (let i = 0; i < apiKey.length; i++) {
+    const code = apiKey.codePointAt(i)!;
+    if (code < 0x20 || code > 0x7e) {
+      const kind = code > 0x7f ? 'non-ASCII' : 'control';
+      return `Invalid API key: contains ${kind} character at index ${i} (U+${code.toString(16).toUpperCase().padStart(4, '0')}). ` +
+        `API keys must contain only printable ASCII characters. This usually indicates a corrupted or truncated key (e.g. UI ellipsis "…" was stored as part of the key).`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Validate that an API key contains only printable ASCII characters valid for HTTP headers.
+ * Google API keys must be valid ByteString values for the x-goog-api-key header.
+ * Throws a descriptive error if the key contains non-printable ASCII characters (e.g. control characters, DEL, or non-ASCII like ellipsis U+2026).
+ */
+function validateApiKeyAscii(apiKey: string): void {
+  const err = apiKeyAsciiError(apiKey);
+  if (err !== null) {
+    throw new Error(err);
+  }
+}
 
 function googleHttpError(res: Response, body: any) {
   const err = providerHttpError(res, `Google API error ${res.status}: ${body?.error?.message ?? res.statusText}`, body);
@@ -250,7 +282,7 @@ const EFFORT_THINKING_BUDGET: Record<'low' | 'medium' | 'high', number> = {
  * logprobs…) are dropped by the platform policy in lib/sampling-params.ts and
  * are ignored here. Exported for tests.
  */
-export function toGeminiExtendedConfig(options?: CompletionOptions): Record<string, unknown> {
+export function toGeminiExtendedConfig(options?: CompletionOptions, modelId?: string): Record<string, unknown> {
   const out: Record<string, unknown> = {
     topK: options?.top_k,
     seed: options?.seed,
@@ -269,16 +301,26 @@ export function toGeminiExtendedConfig(options?: CompletionOptions): Record<stri
     const schema = rf.type === 'json_schema' ? rf.json_schema?.schema : undefined;
     if (schema) out.responseSchema = sanitizeForGemini(schema);
   }
-  // Request-side reasoning control: reasoning_effort → thinkingConfig. Only
-  // set when the client asked — a request without the knob keeps Gemini's
-  // model-default thinking behavior unchanged. includeThoughts surfaces
-  // thought summaries so reasoning_content flows back out (see
-  // extractReasoningContent).
+  // Request-side reasoning control: reasoning_effort and thinking_budget
+  // (`reasoning.max_tokens` on the wire) → thinkingConfig. Only set when the
+  // client asked — a request without either knob keeps Gemini's model-default
+  // thinking behavior unchanged. An explicit 'none'/'minimal' effort always
+  // turns thinking off; otherwise an exact budget beats the effort tier's
+  // default. includeThoughts surfaces thought summaries so reasoning_content
+  // flows back out (see extractReasoningContent).
   const effort = options?.reasoning_effort;
-  if (effort) {
-    out.thinkingConfig = (effort === 'none' || effort === 'minimal')
-      ? { thinkingBudget: 0 }
-      : { thinkingBudget: EFFORT_THINKING_BUDGET[effort], includeThoughts: true };
+  // A client-supplied budget is fitted to the model when the model is known
+  // (see fitGeminiThinkingBudget): an out-of-range value would 400 upstream.
+  const rawBudget = options?.thinking_budget;
+  const budget = rawBudget !== undefined && modelId !== undefined
+    ? fitGeminiThinkingBudget(modelId, rawBudget)
+    : rawBudget;
+  if (effort === 'none' || effort === 'minimal' || budget === 0) {
+    out.thinkingConfig = { thinkingBudget: 0 };
+  } else if (budget !== undefined) {
+    out.thinkingConfig = { thinkingBudget: budget, includeThoughts: true };
+  } else if (effort) {
+    out.thinkingConfig = { thinkingBudget: EFFORT_THINKING_BUDGET[effort], includeThoughts: true };
   }
   return out;
 }
@@ -342,11 +384,41 @@ function extractImageUrl(block: unknown): string | undefined {
   return undefined;
 }
 
+const MAX_IMAGE_REDIRECTS = 3;
+const IMAGE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+// Fetch a caller-supplied image URL with the same address policy custom
+// providers get (#1881): every hop, the first URL and each redirect target, is
+// classified before it is requested, so an image URL (or a public host that
+// redirects) cannot reach cloud metadata or link-local addresses, or private
+// ones when FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set. Redirects are followed
+// by hand for that reason, a few hops at most, since image hosts and CDNs often
+// redirect. Returns null when blocked or failed.
+async function fetchImageChecked(rawUrl: string): Promise<Response | null> {
+  let url = rawUrl;
+  const signal = AbortSignal.timeout(30_000);
+  for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
+    if (!(await assessProviderUrl(url)).allowed) return null;
+    // 30s cap so a stalled image host cannot hang the whole request;
+    // classified as `image` for triage.
+    const res = await proxyFetch(url, { signal, redirect: 'manual' }, 'google', 'image', 30_000);
+    if (!IMAGE_REDIRECT_STATUSES.has(res.status)) return res;
+    await res.body?.cancel().catch(() => {});
+    const location = res.headers.get('location');
+    if (!location) return null;
+    try {
+      url = new URL(location, url).href;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 // Convert an image URL to a Gemini inlineData part. Handles base64 `data:` URLs
 // directly; for `http(s)` URLs we fetch and inline because the Gemini API does
-// not fetch external URLs itself. Fetching a user-supplied URL is a minor SSRF
-// surface, acceptable for a single-user self-hosted proxy; we still restrict to
-// http/https and cap the size. Returns null (part skipped) on any failure.
+// not fetch external URLs itself. The fetch goes through fetchImageChecked
+// above, and the size is capped. Returns null (part skipped) on any failure.
 async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; data: string } | null> {
   const dataMatch = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(url);
   if (dataMatch) {
@@ -360,14 +432,37 @@ async function imageUrlToInlineData(url: string): Promise<{ mimeType: string; da
   }
   if (/^https?:\/\//i.test(url)) {
     try {
-      // Internal helper that turns an image URL into inline data for the
-      // Gemini request body. No formal timeout — relies on the platform's
-      // own default. Use a 30s cap to avoid hanging the whole request when
-      // an image host stalls; classify as `image` for triage.
-      const res = await proxyFetch(url, { signal: AbortSignal.timeout(30_000) }, 'google', 'image', 30_000);
-      if (!res.ok) return null;
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
+      const res = await fetchImageChecked(url);
+      if (!res || !res.ok || !res.body) {
+        await res?.body?.cancel().catch(() => {});
+        return null;
+      }
+      const declared = Number(res.headers.get('content-length'));
+      if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
+        await res.body.cancel().catch(() => {});
+        return null;
+      }
+      // Count while reading: a chunked response has no content-length, and
+      // must not be buffered whole before the cap applies (#2270).
+      const reader = res.body.getReader();
+      const chunks: Buffer[] = [];
+      let size = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > MAX_IMAGE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const buf = Buffer.concat(chunks);
+      if (buf.length === 0) return null;
       const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
       return { mimeType, data: buf.toString('base64') };
     } catch {
@@ -553,6 +648,7 @@ export interface GoogleProviderOptions {
 export class GoogleProvider extends BaseProvider {
   readonly platform = 'google' as const;
   readonly name = 'Google AI Studio';
+  override get apiBaseUrl(): string { return API_BASE; }
   private readonly timeoutMs: number;
 
   constructor(opts: GoogleProviderOptions = {}) {
@@ -568,6 +664,7 @@ export class GoogleProvider extends BaseProvider {
     options?: CompletionOptions,
     quotaContext?: QuotaObservationContext,
   ): Promise<ChatCompletionResponse> {
+    validateApiKeyAscii(apiKey);
     const translated = await toGeminiContents(messages);
     const request = contentsForModel(modelId, translated.contents, translated.systemInstruction);
 
@@ -579,7 +676,7 @@ export class GoogleProvider extends BaseProvider {
         maxOutputTokens: resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget),
         topP: options?.top_p,
         stopSequences: toGeminiStopSequences(options?.stop),
-        ...toGeminiExtendedConfig(options),
+        ...toGeminiExtendedConfig(options, modelId),
       },
       tools,
       // functionCallingConfig is only valid when real function tools are present;
@@ -651,6 +748,7 @@ export class GoogleProvider extends BaseProvider {
     options?: CompletionOptions,
     quotaContext?: QuotaObservationContext,
   ): AsyncGenerator<ChatCompletionChunk> {
+    validateApiKeyAscii(apiKey);
     const translated = await toGeminiContents(messages);
     const request = contentsForModel(modelId, translated.contents, translated.systemInstruction);
 
@@ -662,7 +760,7 @@ export class GoogleProvider extends BaseProvider {
         maxOutputTokens: resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget),
         topP: options?.top_p,
         stopSequences: toGeminiStopSequences(options?.stop),
-        ...toGeminiExtendedConfig(options),
+        ...toGeminiExtendedConfig(options, modelId),
       },
       tools,
       toolConfig: hasFunctionDeclarations(tools) ? toGeminiToolConfig(options?.tool_choice) : undefined,
@@ -712,16 +810,12 @@ export class GoogleProvider extends BaseProvider {
     // have no bound at all on a stalled read. Same first-byte grace as
     // readSseStream too (#584): the chat timeout that bounded the headers also
     // budgets the first read, floored at the stall budget.
-    const inactivityTimeoutMs = streamStallTimeoutMs(this.platform);
-    const firstByteMs = this.firstByteBudgetMs(options?.timeoutMs ?? this.timeoutMs, inactivityTimeoutMs);
-    let awaitingFirstByte = true;
+    // Fallback silent-window cap (#1960), same contract as readSseStream.
+    const read = this.watchedStreamRead(reader, options?.timeoutMs ?? this.timeoutMs);
 
     try {
       while (true) {
-        const { done, value } = awaitingFirstByte
-          ? await this.readWithStallTimeout(() => reader.read(), firstByteMs, this.firstByteTimeoutMessage(firstByteMs))
-          : await this.readWithStallTimeout(() => reader.read(), inactivityTimeoutMs);
-        awaitingFirstByte = false;
+        const { done, value } = await read();
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });
@@ -840,6 +934,10 @@ export class GoogleProvider extends BaseProvider {
   }
 
   async validateKey(apiKey: string, quotaContext?: QuotaObservationContext): Promise<KeyValidationResult> {
+    const asciiErr = apiKeyAsciiError(apiKey);
+    if (asciiErr !== null) {
+      return { valid: false, error: asciiErr };
+    }
     // Transport errors propagate — health.ts marks status='error' without
     // counting toward auto-disable.
     const res = await this.fetchWithTimeout(

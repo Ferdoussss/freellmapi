@@ -11,7 +11,7 @@ import { TestModelsDialog } from './test-models-dialog'
 import { selectTestableModels } from '@/lib/test-models'
 
 vi.mock('@/lib/api', () => ({ apiFetch: vi.fn() }))
-vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+vi.mock('@/lib/toast', () => ({ toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() } }))
 vi.mock('@/components/ui/dialog', () => ({
   Dialog: ({ children }: { children: ReactNode }) => <div>{children}</div>,
   DialogPopup: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -54,6 +54,7 @@ describe('TestModelsDialog', () => {
     vi.mocked(apiFetch).mockReset()
     vi.mocked(toast.success).mockReset()
     vi.mocked(toast.error).mockReset()
+    vi.mocked(toast.info).mockReset()
     onOpenChange.mockReset()
     container = document.createElement('div'); document.body.appendChild(container); root = createRoot(container)
   })
@@ -75,6 +76,8 @@ describe('TestModelsDialog', () => {
   it('lists only the provider\'s models and fires the pinned test for the clicked one', async () => {
     vi.mocked(apiFetch).mockImplementation(async (path: string) => {
       if (path === '/api/models') return MODELS
+      if (path === '/api/search/engines') return []
+      if (path === '/api/decisions/models') return []
       if (path === '/api/models/2/test') return { success: true, modelId: 'llama-70b', latencyMs: 321 }
       throw new Error(`unexpected ${path}`)
     })
@@ -97,6 +100,8 @@ describe('TestModelsDialog', () => {
   it('shows the provider\'s reason on a failed test and does not re-fire within the throttle window', async () => {
     vi.mocked(apiFetch).mockImplementation(async (path: string) => {
       if (path === '/api/models') return MODELS
+      if (path === '/api/search/engines') return []
+      if (path === '/api/decisions/models') return []
       if (path === '/api/models/3/test') return { success: false, modelId: 'gemini-flash', latencyMs: 40, error: 'Google API error 429: quota' }
       throw new Error(`unexpected ${path}`)
     })
@@ -116,8 +121,43 @@ describe('TestModelsDialog', () => {
     expect(vi.mocked(toast.error).mock.calls[1][0]).toMatch(/wait \d+s/)
   })
 
+  it('shows a calm paused notice when the model key is on cooldown', async () => {
+    const resumeAt = Date.now() + 6 * 60_000
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/models') return MODELS
+      if (path === '/api/search/engines') return []
+      if (path === '/api/decisions/models') return []
+      if (path === '/api/keys') return [{ id: 1, platform: 'groq', enabled: true, status: 'healthy', cooldowns: [{ modelId: 'llama-70b', source: 'heuristic', expiresAtMs: resumeAt, remainingMs: 6 * 60_000 }] }]
+      if (path === '/api/keys/providers') return { providers: [{ platform: 'openrouter', name: 'OpenRouter', kind: 'chat', supportsChat: true, configured: false, modelCount: 20, bestRank: 5 }] }
+      if (path === '/api/models/2/test') return {
+        success: false,
+        modelId: 'llama-70b',
+        latencyMs: 0,
+        reason: 'paused',
+        pausedKeyCount: 1,
+        retryAtMs: resumeAt,
+        error: '1 key is paused by provider free limits and comes back in about 6 minutes. Add keys from more providers in Keys.',
+      }
+      throw new Error(`unexpected ${path}`)
+    })
+    await mount('groq')
+    act(() => { testButtons()[0].click() })
+    await flush()
+    expect(container.textContent).toContain('Paused until')
+    expect(container.textContent).toContain('1 key is paused by free limits.')
+    expect(container.textContent).toContain('Add more providers')
+    expect(container.textContent).not.toContain('Failed')
+    expect(toast.info).toHaveBeenCalledTimes(1)
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
   it('says so when a custom key has no models yet', async () => {
-    vi.mocked(apiFetch).mockImplementation(async () => MODELS)
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path === '/api/models') return MODELS
+      if (path === '/api/search/engines') return []
+      if (path === '/api/decisions/models') return []
+      return MODELS
+    })
     await mount('custom', 99)
     expect(container.querySelector('[data-testid="test-models-list"]')).toBeNull()
     expect(container.textContent).toContain('No models configured for this provider.')

@@ -437,10 +437,26 @@ describe('reapplyCachedCatalog', () => {
       (getDb().prepare('SELECT enabled FROM models WHERE id = ?').get(row.id) as { enabled: number }).enabled,
     ).toBe(1);
 
-    // Same model, still listed enabled, but a catalog the install has not seen.
+    // Same model, still listed enabled, in a catalog the install has not seen:
+    // the catalog can be behind the provider, so the retirement stays.
     const newer = catalogOf(existingAsCatalogModels());
     newer.version = '2099.02.02';
     applyCatalog(getDb(), newer);
+    expect(getCatalogModelTombstone(getDb(), 'chat', 'groq', 'replay-retired')?.source).toBe('upstream_eol');
+    expect(chainOff()).toBe(0);
+
+    // The catalog lists it disabled (agrees it is gone), then enabled again
+    // (the provider brought it back): only that lifts the retirement.
+    const disabled = catalogOf(existingAsCatalogModels().map((m) =>
+      m.platform === 'groq' && m.modelId === 'replay-retired' ? { ...m, enabled: false } : m));
+    disabled.version = '2099.02.03';
+    applyCatalog(getDb(), disabled);
+    expect(getCatalogModelTombstone(getDb(), 'chat', 'groq', 'replay-retired')?.source).toBe('upstream_eol');
+
+    const relisted = catalogOf(existingAsCatalogModels().map((m) =>
+      m.platform === 'groq' && m.modelId === 'replay-retired' ? { ...m, enabled: true } : m));
+    relisted.version = '2099.02.04';
+    applyCatalog(getDb(), relisted);
     expect(getCatalogModelTombstone(getDb(), 'chat', 'groq', 'replay-retired')).toBeUndefined();
     expect(chainOff()).toBe(1);
   });
@@ -926,5 +942,21 @@ describe('applyCatalog: decisionModels', () => {
     (catalog.decisionModels![0] as any).enabled = 'yes';
     setSetting('catalog_applied_json', JSON.stringify(catalog));
     expect(reapplyCachedCatalog().reapplied).toBe(false);
+  });
+
+  it('never prunes a custom decision row (#1777)', () => {
+    // A user-registered custom decision row is not a catalog row: a catalog
+    // sync carrying the built-in registry must leave it alone, the way the
+    // custom search relay survives a search sync. Without the
+    // CATALOG_DECISION_PLATFORMS exclusion, adding 'custom' to the adapters
+    // would make the prune loop delete this row on the next sync.
+    getDb().prepare(`
+      INSERT INTO media_models (platform, model_id, display_name, modality, priority, enabled, quota_label)
+      VALUES ('custom', 'my-decider', 'My Decider', 'decision', 9, 1, 'custom endpoint')
+    `).run();
+    applyCatalog(getDb(), decisionCatalog(decisionRoster()));
+    expect(decisionRows().map(r => r.model_id)).toContain('my-decider');
+    applyCatalog(getDb(), decisionCatalog([]));
+    expect(decisionRows().map(r => r.model_id)).toEqual(['my-decider']);
   });
 });

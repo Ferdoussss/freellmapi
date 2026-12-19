@@ -46,6 +46,23 @@ import * as removeGithubProvider from '../migrations/20261017_000002_remove_gith
 import * as requestFailureAttribution from '../migrations/20261017_233153_request_failure_attribution.js';
 import * as removeAurayProvider from '../migrations/20261019_000001_remove_auray_provider.js';
 import * as keyLastHealthyAt from '../migrations/20261020_000001_key_last_healthy_at.js';
+import * as customMediaEndpointIdentity from '../migrations/20261028_000001_custom_media_endpoint_identity.js';
+import * as cloudflareNeuronUsage from '../migrations/20261104_000001_cloudflare_neuron_usage.js';
+import * as keyVerificationBasis from '../migrations/20261105_000001_key_verification_basis.js';
+import * as modelMonthlyUsage from '../migrations/20261111_000001_model_monthly_usage.js';
+import * as profileRoutingStrategy from '../migrations/20261111_000002_profile_routing_strategy.js';
+import * as embeddingRateLimits from '../migrations/20261117_000001_embedding_rate_limits.js';
+import * as customEmbeddingInputType from '../migrations/20261117_000002_custom_embedding_input_type.js';
+import * as embeddingSourceProvenance from '../migrations/20261118_000001_embedding_source_provenance.js';
+import * as oidcIdentities from '../migrations/20261124_000001_oidc_identities.js';
+import * as mediaSourceProvenance from '../migrations/20261125_000001_media_source_provenance.js';
+import * as customDecisionFormat from '../migrations/20261130_000001_custom_decision_format.js';
+import * as requestAttemptsPointer from '../migrations/20261201_000001_request_attempts_pointer.js';
+import * as chainRetirementMark from '../migrations/20261203_000001_chain_retirement_mark.js';
+import * as chainKeywordRules from '../migrations/20261209_000001_chain_keyword_rules.js';
+import * as modelEgress from '../migrations/20261209_000002_model_egress.js';
+import * as playgroundAttachments from '../migrations/20261211_000001_playground_attachments.js';
+import * as tombstoneCatalogAck from '../migrations/20261216_000001_tombstone_catalog_ack.js';
 
 export interface MigrationModule {
   up(db: Db): void;
@@ -104,6 +121,22 @@ export const REMOVE_GITHUB_PROVIDER_FILENAME = '20261017_000002_remove_github_pr
 export const REQUEST_FAILURE_ATTRIBUTION_FILENAME = '20261017_233153_request_failure_attribution.ts';
 export const REMOVE_AURAY_PROVIDER_FILENAME = '20261019_000001_remove_auray_provider.ts';
 export const KEY_LAST_HEALTHY_AT_FILENAME = '20261020_000001_key_last_healthy_at.ts';
+export const CLOUDFLARE_NEURON_USAGE_FILENAME = '20261104_000001_cloudflare_neuron_usage.ts';
+export const KEY_VERIFICATION_BASIS_FILENAME = '20261105_000001_key_verification_basis.ts';
+export const MODEL_MONTHLY_USAGE_FILENAME = '20261111_000001_model_monthly_usage.ts';
+export const PROFILE_ROUTING_STRATEGY_FILENAME = '20261111_000002_profile_routing_strategy.ts';
+export const EMBEDDING_RATE_LIMITS_FILENAME = '20261117_000001_embedding_rate_limits.ts';
+export const CUSTOM_EMBEDDING_INPUT_TYPE_FILENAME = '20261117_000002_custom_embedding_input_type.ts';
+export const EMBEDDING_SOURCE_PROVENANCE_FILENAME = '20261118_000001_embedding_source_provenance.ts';
+export const OIDC_IDENTITIES_FILENAME = '20261124_000001_oidc_identities.ts';
+export const MEDIA_SOURCE_PROVENANCE_FILENAME = '20261125_000001_media_source_provenance.ts';
+export const CUSTOM_DECISION_FORMAT_FILENAME = '20261130_000001_custom_decision_format.ts';
+export const REQUEST_ATTEMPTS_POINTER_FILENAME = '20261201_000001_request_attempts_pointer.ts';
+export const CHAIN_RETIREMENT_MARK_FILENAME = '20261203_000001_chain_retirement_mark.ts';
+export const CHAIN_KEYWORD_RULES_FILENAME = '20261209_000001_chain_keyword_rules.ts';
+export const MODEL_EGRESS_FILENAME = '20261209_000002_model_egress.ts';
+export const PLAYGROUND_ATTACHMENTS_FILENAME = '20261211_000001_playground_attachments.ts';
+export const TOMBSTONE_CATALOG_ACK_FILENAME = '20261216_000001_tombstone_catalog_ack.ts';
 
 export const DEFAULT_MIGRATIONS: readonly DefaultMigration[] = [
   { filename: LEGACY_BASELINE_FILENAME, module: legacyBaseline },
@@ -153,4 +186,21 @@ export const DEFAULT_MIGRATIONS: readonly DefaultMigration[] = [
   { filename: REQUEST_FAILURE_ATTRIBUTION_FILENAME, module: requestFailureAttribution },
   { filename: REMOVE_AURAY_PROVIDER_FILENAME, module: removeAurayProvider },
   { filename: KEY_LAST_HEALTHY_AT_FILENAME, module: keyLastHealthyAt },
+  { filename: '20261028_000001_custom_media_endpoint_identity.ts', module: customMediaEndpointIdentity },
+  { filename: CLOUDFLARE_NEURON_USAGE_FILENAME, module: cloudflareNeuronUsage },
+  { filename: KEY_VERIFICATION_BASIS_FILENAME, module: keyVerificationBasis },
+  { filename: MODEL_MONTHLY_USAGE_FILENAME, module: modelMonthlyUsage },
+  { filename: PROFILE_ROUTING_STRATEGY_FILENAME, module: profileRoutingStrategy },
+  { filename: EMBEDDING_RATE_LIMITS_FILENAME, module: embeddingRateLimits },
+  { filename: CUSTOM_EMBEDDING_INPUT_TYPE_FILENAME, module: customEmbeddingInputType },
+  { filename: EMBEDDING_SOURCE_PROVENANCE_FILENAME, module: embeddingSourceProvenance },
+  { filename: OIDC_IDENTITIES_FILENAME, module: oidcIdentities },
+  { filename: MEDIA_SOURCE_PROVENANCE_FILENAME, module: mediaSourceProvenance },
+  { filename: CUSTOM_DECISION_FORMAT_FILENAME, module: customDecisionFormat },
+  { filename: REQUEST_ATTEMPTS_POINTER_FILENAME, module: requestAttemptsPointer },
+  { filename: CHAIN_RETIREMENT_MARK_FILENAME, module: chainRetirementMark },
+  { filename: CHAIN_KEYWORD_RULES_FILENAME, module: chainKeywordRules },
+  { filename: MODEL_EGRESS_FILENAME, module: modelEgress },
+  { filename: PLAYGROUND_ATTACHMENTS_FILENAME, module: playgroundAttachments },
+  { filename: TOMBSTONE_CATALOG_ACK_FILENAME, module: tombstoneCatalogAck },
 ];

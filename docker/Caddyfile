@@ -1,0 +1,23 @@
+# Caddy front door for docker-compose.yml (see docker-compose.caddy.yml).
+#
+# Caddy terminates TLS and proxies to the app over the compose network, so the
+# app itself never has to be published. Streaming responses are passed through
+# unbuffered; without `flush_interval -1` token streams arrive in bursts.
+
+{$FREELMAPI_DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy freellmapi:3001 {
+		flush_interval -1
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

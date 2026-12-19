@@ -35,6 +35,9 @@ async function flush() { for (let i = 0; i < 4; i++) await act(async () => { awa
 async function mount(models: DecisionModel[]) {
   vi.mocked(apiFetch).mockReset().mockImplementation(async (path: string) => {
     if (path === '/api/decisions/models') return models
+    if (path.endsWith('/test')) {
+      return { success: true, model: '@cf/cloudflare/clef-flash', provider: 'cloudflare', latencyMs: 812, answer: 'positive' }
+    }
     if (path === '/api/decisions/try') {
       return {
         model: '@cf/cloudflare/clef-flash', provider: 'cloudflare', usage: { input_tokens: 10, output_tokens: 0 },
@@ -90,6 +93,34 @@ it('runs a test decision and shows the answer with probabilities', async () => {
   expect(text).toContain('Answer: code')
   expect(text).toContain('91% confident')
   expect(text).toContain('93%')
+})
+
+it('tests one decision model from its card', async () => {
+  await mount([model({})])
+  const test = [...container.querySelectorAll('button')].find(b => b.textContent === 'Test') as HTMLButtonElement
+  await act(async () => { test.click() })
+  await flush()
+  expect(vi.mocked(apiFetch)).toHaveBeenCalledWith('/api/decisions/models/1/test', { method: 'POST' })
+  expect(container.textContent).toContain('@cf/cloudflare/clef-flash · 812 ms')
+})
+
+it('does not offer a test for a model with no key', async () => {
+  await mount([model({ keyCount: 0, healthyKeyCount: 0 })])
+  const test = [...container.querySelectorAll('button')].find(b => b.textContent === 'Test') as HTMLButtonElement
+  expect(test.disabled).toBe(true)
+})
+
+it('names the wire format of a custom decision endpoint, and none for catalog rows (#2148)', async () => {
+  await mount([
+    model({}),
+    model({ id: 2, platform: 'custom', modelId: 'laya', displayName: 'laya', quotaLabel: 'custom endpoint', decisionFormat: 'systemone' }),
+    model({ id: 3, platform: 'custom', modelId: 'shim', displayName: 'shim', quotaLabel: 'custom endpoint', decisionFormat: 'decide' }),
+  ])
+  const text = container.textContent ?? ''
+  expect(text).toContain('custom · custom endpoint · System One')
+  expect(text).toContain('custom · custom endpoint · /decide')
+  expect(text).toContain('cloudflare · Workers AI free daily neurons')
+  expect(text).not.toContain('Workers AI free daily neurons · ')
 })
 
 it('shows the empty state before the catalog syncs', async () => {
