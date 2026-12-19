@@ -290,6 +290,9 @@ this work.
 - [ ] `ALLOWED_HOSTS` is set if the app is reachable by a public hostname
       (blocks DNS-rebinding requests with foreign Host headers).
 - [ ] `TRUST_PROXY=1` only when a proxy is actually in front.
+- [ ] `FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS=true` on a VPS or anywhere the
+      dashboard is shared: custom provider, proxy, and Fetch Relay URLs then
+      cannot reach loopback, RFC1918, or cloud metadata addresses.
 - [ ] Backups are copied off the host and a restore has been rehearsed once.
 - [ ] `docker compose down -v` is never used on this stack.
 
