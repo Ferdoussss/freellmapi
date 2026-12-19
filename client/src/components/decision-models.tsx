@@ -37,6 +37,13 @@ function DecisionModelCard({
   pending: boolean
 }) {
   const { t } = useI18n()
+  // Same one-click proof the chat and search tables have: send one decision to
+  // this row and say which model actually answered.
+  const test = useMutation({
+    mutationFn: () => apiFetch<{ model: string; latencyMs: number }>(`/api/decisions/models/${m.id}/test`, {
+      method: 'POST',
+    }),
+  })
   return (
     <section className={`rounded-3xl border bg-card p-5 ${m.enabled ? '' : 'opacity-60'}`}>
       <div className="flex items-center gap-3">
@@ -51,14 +58,31 @@ function DecisionModelCard({
           </div>
           <div className="truncate font-mono text-[11px] text-muted-foreground">{m.modelId}</div>
           <div className="truncate text-[11px] text-muted-foreground">
-            {[m.platform, m.quotaLabel].filter(Boolean).join(' · ')}
+            {/* A custom row also names the format its endpoint is called in
+                (#2148): route and format names, the same in every language. */}
+            {[m.platform, m.quotaLabel, m.decisionFormat === 'systemone' ? 'System One' : m.decisionFormat === 'decide' ? '/decide' : null]
+              .filter(Boolean).join(' · ')}
           </div>
         </div>
         <span className="text-xs text-muted-foreground tabular-nums">
           {t('decision.thisMonth', { count: m.decisionsThisMonth })}
         </span>
+        <button
+          type="button"
+          className="text-xs underline disabled:opacity-50"
+          onClick={() => test.mutate()}
+          disabled={!m.enabled || m.keyCount === 0 || test.isPending}
+        >
+          {test.isPending ? t('decision.tryRunning') : t('keys.testModel')}
+        </button>
         <Switch checked={m.enabled} onCheckedChange={onToggle} disabled={pending} aria-label={m.displayName} />
       </div>
+      {test.isSuccess && (
+        <p role="status" className="mt-2 text-xs text-muted-foreground">
+          {t('decision.tryServedBy', { model: test.data.model, latency: test.data.latencyMs })}
+        </p>
+      )}
+      {test.isError && <p role="alert" className="mt-2 text-xs text-destructive">{test.error.message}</p>}
     </section>
   )
 }
@@ -71,6 +95,8 @@ function TryDecision({ models }: { models: DecisionModel[] }) {
   const [question, setQuestion] = useState('')
   const [options, setOptions] = useState('')
   const [model, setModel] = useState(AUTO)
+  const sentiment = model === 'text-sentiment-analyzer'
+  const fixedOptions = 'positive, negative, neutral'
   const [latency, setLatency] = useState<number | null>(null)
 
   const run = useMutation({
@@ -80,8 +106,8 @@ function TryDecision({ models }: { models: DecisionModel[] }) {
         method: 'POST',
         body: JSON.stringify({
           state: text.trim() || t('decision.tryTextPlaceholder'),
-          question: question.trim() || t('decision.tryQuestionPlaceholder'),
-          options: parseOptions(options || t('decision.tryOptionsPlaceholder')),
+          question: sentiment ? 'Classify sentiment' : question.trim() || t('decision.tryQuestionPlaceholder'),
+          options: parseOptions(sentiment ? fixedOptions : options || t('decision.tryOptionsPlaceholder')),
           ...(model !== AUTO ? { model } : {}),
         }),
       })
@@ -90,10 +116,10 @@ function TryDecision({ models }: { models: DecisionModel[] }) {
     },
   })
 
-  const optionList = parseOptions(options || t('decision.tryOptionsPlaceholder'))
+  const optionList = parseOptions(sentiment ? fixedOptions : options || t('decision.tryOptionsPlaceholder'))
   const answer = run.data?.answers?.answer as { choice?: string; confidence?: number; probabilities?: Record<string, number> } | undefined
   // Clairic accepts extraction fields, not this playground's choice question.
-  const enabled = models.filter(m => m.enabled && m.modelId !== '@cf/cloudflare/clairic')
+  const enabled = models.filter(m => m.enabled && !['@cf/cloudflare/clairic', '@cf/cloudflare/clairic-flash'].includes(m.modelId))
 
   return (
     <section className="rounded-3xl border bg-card p-5 space-y-3">
@@ -113,7 +139,8 @@ function TryDecision({ models }: { models: DecisionModel[] }) {
           <Label className="text-xs" htmlFor="decision-question">{t('decision.tryQuestion')}</Label>
           <Input
             id="decision-question"
-            value={question}
+            value={sentiment ? 'Classify sentiment' : question}
+            disabled={sentiment}
             onChange={e => setQuestion(e.target.value)}
             placeholder={t('decision.tryQuestionPlaceholder')}
           />
@@ -122,7 +149,8 @@ function TryDecision({ models }: { models: DecisionModel[] }) {
           <Label className="text-xs" htmlFor="decision-options">{t('decision.tryOptions')}</Label>
           <Input
             id="decision-options"
-            value={options}
+            value={sentiment ? fixedOptions : options}
+            disabled={sentiment}
             onChange={e => setOptions(e.target.value)}
             placeholder={t('decision.tryOptionsPlaceholder')}
           />

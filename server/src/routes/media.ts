@@ -7,6 +7,7 @@ import { deleteUnusedCustomEndpointKey } from '../lib/custom-provider-cleanup.js
 import { resolveCustomEndpointKey } from '../services/custom-endpoint.js';
 import { registerCustomMediaModel } from '../services/custom-media-register.js';
 import { listAllMediaModels } from '../services/media.js';
+import { CUSTOM_DECISION_FORMATS, customDecisionFormatOf } from '../services/decision.js';
 
 export const mediaRouter = Router();
 
@@ -72,6 +73,12 @@ mediaRouter.get('/usage', (req: Request, res: Response) => {
      AND r.status = 'success'
      AND r.platform = mm.platform
      AND r.model_id = mm.model_id
+     AND (r.media_model_db_id = mm.id OR (r.media_model_db_id IS NULL AND (
+       mm.platform <> 'custom' OR mm.endpoint_scope = COALESCE((
+         SELECT RTRIM(TRIM(k.base_url), '/') FROM api_keys k
+         WHERE k.id = r.key_id AND k.platform = 'custom'
+       ), '')
+     )))
      AND r.created_at >= datetime('now', 'start of month')
     WHERE mm.modality = ? AND mm.enabled = 1
     GROUP BY mm.id
@@ -109,7 +116,13 @@ const customMediaSchema = z.object({
   // 'search' registers a custom web search relay (Tavily wire shape at
   // POST {base_url}/search), listed on the Search page and tried first by
   // POST /v1/search (#1174).
-  modality: z.enum(['image', 'audio', 'transcription', 'search']),
+  // 'decision' registers a custom decision endpoint (proposed generic
+  // contract at POST {base_url}/decide — see services/decision.ts), listed
+  // on the Decision page and runnable by POST /v1/decisions (#1777).
+  modality: z.enum(['image', 'audio', 'transcription', 'search', 'decision']),
+  // Decision only (#2148): the wire format of the endpoint. Omitted keeps the
+  // stored format of a known model; a new model defaults to 'decide'.
+  decisionFormat: z.enum(CUSTOM_DECISION_FORMATS).optional(),
   apiKey: z.string().optional(),
   label: z.string().optional(),
   quotaLabel: z.string().optional(),
@@ -118,7 +131,12 @@ const customMediaSchema = z.object({
 mediaRouter.post('/custom', (req: Request, res: Response) => {
   const parsed = customMediaSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: { message: parsed.error.errors.map(e => e.message).join(', ') } });
+    res.status(400).json({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } });
+    return;
+  }
+
+  if (parsed.data.decisionFormat !== undefined && parsed.data.modality !== 'decision') {
+    res.status(400).json({ error: { message: 'decisionFormat applies to decision endpoints only' } });
     return;
   }
 
@@ -147,13 +165,14 @@ mediaRouter.post('/custom', (req: Request, res: Response) => {
       displayName: submittedName,
       modality: parsed.data.modality,
       quotaLabel,
+      decisionFormat: parsed.data.decisionFormat,
     });
     return { modelDbId, keyId, storedKeyForMask };
   });
 
   const result = upsert();
-  const storedName = (db.prepare('SELECT display_name FROM media_models WHERE id = ?')
-    .get(result.modelDbId) as { display_name: string }).display_name;
+  const stored = db.prepare('SELECT display_name, decision_format FROM media_models WHERE id = ?')
+    .get(result.modelDbId) as { display_name: string; decision_format: string | null };
   res.status(201).json({
     success: true,
     keyId: result.keyId,
@@ -161,8 +180,9 @@ mediaRouter.post('/custom', (req: Request, res: Response) => {
     platform: 'custom',
     baseUrl,
     model: modelId,
-    displayName: storedName,
+    displayName: stored.display_name,
     modality: parsed.data.modality,
+    ...(parsed.data.modality === 'decision' ? { decisionFormat: customDecisionFormatOf(stored.decision_format) } : {}),
     maskedKey: maskKey(result.storedKeyForMask),
   });
 });

@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   LineChart, Line, Legend,
@@ -22,6 +22,7 @@ import {
   KeyRound,
   Layers,
   List,
+  Loader2,
   Network,
   Server,
   TriangleAlert,
@@ -31,8 +32,10 @@ import {
 } from 'lucide-react'
 import { apiFetch } from '@/lib/api'
 import { SegmentedControl } from '@/components/ui/segmented-control'
+import { WrappedButton, WrappedDialog } from '@/components/wrapped-dialog'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogPopup, DialogTitle } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { PageHeader } from '@/components/page-header'
@@ -46,9 +49,20 @@ import { categoryAxisProps, verticalCategoryAxisProps } from '@/lib/chart-axis'
 import { useI18n } from '@/i18n'
 import type { SearchAnalytics } from '@/lib/search'
 
-type TimeRange = '24h' | '7d' | '30d' | '90d'
+type TimeRange = '24h' | '7d' | '30d' | '90d' | 'all'
 
-const TIME_RANGES: TimeRange[] = ['24h', '7d', '30d', '90d']
+const TIME_RANGES: TimeRange[] = ['24h', '7d', '30d', '90d', 'all']
+
+// Toggle label per range. `all` is the lifetime view: headline totals are the
+// never-pruned counters, while the breakdowns below cover the history this
+// install still retains (see analytics.rangeAllNote).
+const RANGE_LABEL_KEYS: Record<TimeRange, string> = {
+  '24h': 'analytics.range24h',
+  '7d': 'analytics.range7d',
+  '30d': 'analytics.range30d',
+  '90d': 'analytics.range90d',
+  all: 'analytics.rangeAll',
+}
 
 // The range toggle sticks: whichever window you last looked at is the one the
 // tab opens with next time, instead of always snapping back to 7d (#711).
@@ -268,8 +282,8 @@ interface RecentCallRow {
   // user's key label ("Ollama box") names the real provider. Null when the
   // key was deleted or never labelled.
   keyLabel: string | null
-  // Failover-ladder length: attempts hang off the TERMINAL row of a proxied
-  // request, so mid-ladder failure rows report 0.
+  // Failover-ladder length. Attempts are stored on the TERMINAL row of a
+  // proxied request; mid-ladder failure rows point to it and report the same.
   attemptCount: number
 }
 
@@ -550,6 +564,13 @@ const chartVars = `
 export default function AnalyticsPage() {
   const { t } = useI18n()
   const [range, setRange] = useState<TimeRange>(storedRange)
+  const [wrappedOpen, setWrappedOpen] = useState(false)
+  // The 2026 Wrapped button shows in December only (server decides).
+  const { data: wrappedStatus } = useQuery({
+    queryKey: ['analytics', 'wrapped', 'status'],
+    queryFn: () => apiFetch<{ active: boolean }>('/api/analytics/wrapped/status'),
+    staleTime: 60 * 60 * 1000,
+  })
   const updateRange = (r: TimeRange) => {
     setRange(r)
     try { localStorage.setItem(RANGE_KEY, r) } catch { /* ignore */ }
@@ -558,7 +579,7 @@ export default function AnalyticsPage() {
   // render (calling Date.now() during render is impure and non-deterministic).
   const [now] = useState(() => Date.now())
 
-  const { data: summary, isLoading: summaryLoading } = useQuery({
+  const { data: summary, isLoading: summaryLoading, isLoadingError: summaryFailed } = useQuery({
     queryKey: ['analytics', 'summary', range],
     queryFn: () => apiFetch<SummaryResponse>(`/api/analytics/summary?range=${range}`),
   })
@@ -571,7 +592,7 @@ export default function AnalyticsPage() {
     queryFn: () => apiFetch<CacheStatsResponse>('/api/cache/stats'),
   })
 
-  const { data: byPlatform = [] } = useQuery({
+  const { data: byPlatform = [], isLoadingError: byPlatformFailed } = useQuery({
     queryKey: ['analytics', 'by-platform', range],
     queryFn: () => apiFetch<ByPlatformRow[]>(`/api/analytics/by-platform?range=${range}`),
   })
@@ -581,7 +602,7 @@ export default function AnalyticsPage() {
   // shows 'relay.example.com', not 'custom:https://relay.example.com' (#889).
   const providerDisplay = new Map(byPlatform.map((p) => [p.providerId, p.endpoint ?? p.platform]))
 
-  const { data: byClient = [] } = useQuery({
+  const { data: byClient = [], isLoadingError: byClientFailed } = useQuery({
     queryKey: ['analytics', 'by-client', range],
     queryFn: () => apiFetch<ByClientRow[]>(`/api/analytics/by-client?range=${range}`),
   })
@@ -590,22 +611,22 @@ export default function AnalyticsPage() {
   // timeline hours/days on the viewer's wall clock instead of UTC.
   const tzOffset = -new Date().getTimezoneOffset()
 
-  const { data: timeline = [] } = useQuery({
+  const { data: timeline = [], isLoadingError: timelineFailed } = useQuery({
     queryKey: ['analytics', 'timeline', range, tzOffset],
     queryFn: () => apiFetch<TimelineBucket[]>(`/api/analytics/timeline?range=${range}&tzOffset=${tzOffset}`),
   })
 
-  const { data: byModel = [] } = useQuery({
+  const { data: byModel = [], isLoadingError: byModelFailed } = useQuery({
     queryKey: ['analytics', 'by-model', range],
     queryFn: () => apiFetch<ByModelRow[]>(`/api/analytics/by-model?range=${range}`),
   })
 
-  const { data: byKey = [] } = useQuery({
+  const { data: byKey = [], isLoadingError: byKeyFailed } = useQuery({
     queryKey: ['analytics', 'by-key', range],
     queryFn: () => apiFetch<ByKeyRow[]>(`/api/analytics/by-key?range=${range}`),
   })
 
-  const { data: errors = [] } = useQuery({
+  const { data: errors = [], isLoadingError: errorsFailed } = useQuery({
     queryKey: ['analytics', 'errors', range],
     queryFn: () => apiFetch<RecentErrorRow[]>(`/api/analytics/errors?range=${range}`),
   })
@@ -619,7 +640,7 @@ export default function AnalyticsPage() {
     retry: false,
   })
 
-  const { data: errorDist } = useQuery({
+  const { data: errorDist, isLoadingError: errorDistFailed } = useQuery({
     queryKey: ['analytics', 'error-distribution', range],
     queryFn: () => apiFetch<ErrorDistribution>(`/api/analytics/error-distribution?range=${range}`),
   })
@@ -631,7 +652,7 @@ export default function AnalyticsPage() {
   const [platformFilter, setPlatformFilter] = useState<string>('all')
   const [detailId, setDetailId] = useState<number | null>(null)
 
-  const { data: recentCalls } = useQuery({
+  const { data: recentCalls, isLoadingError: recentCallsFailed } = useQuery({
     queryKey: ['analytics', 'requests', range, statusFilter, platformFilter],
     queryFn: () => {
       const params = new URLSearchParams({ range, limit: '100' })
@@ -642,6 +663,20 @@ export default function AnalyticsPage() {
       return apiFetch<RecentCallsResponse>(`/api/analytics/requests?${params}`)
     },
   })
+
+  // A query that failed before it ever answered has no data, and the panels
+  // would read that as an empty install ($0.00, 0%, "No data"). Say it failed.
+  const queryClient = useQueryClient()
+  const coreLoadFailed = summaryFailed || byPlatformFailed || byClientFailed || timelineFailed || byModelFailed || byKeyFailed || errorsFailed || errorDistFailed || recentCallsFailed
+  const [retrying, setRetrying] = useState(false)
+  async function retryLoad() {
+    setRetrying(true)
+    try {
+      await queryClient.refetchQueries({ queryKey: ['analytics'], type: 'active' })
+    } finally {
+      setRetrying(false)
+    }
+  }
 
   // Per-table column sort (client-side, remembered per table). `null` keeps
   // the API order, so the memoised arrays are the query data itself then.
@@ -667,10 +702,11 @@ export default function AnalyticsPage() {
   // hint carries the selected period's actual amount and the projection
   // basis. Querying 30d separately is free: react-query shares the cache
   // with the 30d tab.
-  const { data: summary30 } = useQuery({
+  const { data: summary30, isLoadingError: summary30Failed } = useQuery({
     queryKey: ['analytics', 'summary', '30d'],
     queryFn: () => apiFetch<SummaryResponse>(`/api/analytics/summary?range=30d`),
   })
+  const loadFailed = coreLoadFailed || summary30Failed
   const actualSavings = summary?.estimatedCostSavings ?? 0
   const baseSavings = summary30?.estimatedCostSavings ?? 0
   const spanDays = (() => {
@@ -686,11 +722,17 @@ export default function AnalyticsPage() {
   const rangeLabel = range === '24h' ? t('analytics.rangeLabel24h')
     : range === '7d' ? t('analytics.rangeLabel7d')
     : range === '30d' ? t('analytics.rangeLabel30d')
-    : t('analytics.rangeLabel90d')
+    : range === '90d' ? t('analytics.rangeLabel90d')
+    : t('analytics.rangeAll')
   const spanLabel = spanDays >= 2 ? t('analytics.spanDays', { count: Math.round(spanDays) }) : t('analytics.spanHours', { count: Math.max(1, Math.round(spanDays * 24)) })
-  const savingsHint = extrapolated
-    ? t('analytics.savingsHint', { actual: actualSavings.toFixed(2), range: rangeLabel, span: spanLabel })
-    : t('analytics.savingsHintExact', { actual: actualSavings.toFixed(2), range: rangeLabel })
+  // `all` reads its own hint: "over the last all time" reads wrong, and the
+  // selected range only bounds the raw rows behind `actualSavings`, so the
+  // wording says "all retained history" rather than claiming a lifetime figure.
+  const savingsHint = range === 'all'
+    ? t('analytics.savingsHintAll', { actual: actualSavings.toFixed(2), span: spanLabel })
+    : extrapolated
+      ? t('analytics.savingsHint', { actual: actualSavings.toFixed(2), range: rangeLabel, span: spanLabel })
+      : t('analytics.savingsHintExact', { actual: actualSavings.toFixed(2), range: rangeLabel })
 
   // Pinned = the client named a specific model instead of auto-routing.
   // Honored = that model actually served it (the rest failed over).
@@ -723,20 +765,36 @@ export default function AnalyticsPage() {
       <style>{chartVars}</style>
       <PageHeader
         title={t('analytics.title')}
-        description={t('analytics.description')}
+        description={range === 'all' ? t('analytics.rangeAllNote') : t('analytics.description')}
         actions={
-          <SegmentedControl
-            value={range}
-            onValueChange={updateRange}
-            options={TIME_RANGES.map(r => ({
-              value: r,
-              label: t(r === '24h' ? 'analytics.range24h' : r === '7d' ? 'analytics.range7d' : r === '30d' ? 'analytics.range30d' : 'analytics.range90d'),
-            }))}
-            ariaLabel={t('analytics.title')}
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            {wrappedStatus?.active === true && <WrappedButton onClick={() => setWrappedOpen(true)} />}
+            <SegmentedControl
+              value={range}
+              onValueChange={updateRange}
+              options={TIME_RANGES.map(r => ({
+                value: r,
+                label: t(RANGE_LABEL_KEYS[r]),
+              }))}
+              ariaLabel={t('analytics.title')}
+            />
+          </div>
         }
       />
 
+      {loadFailed ? (
+        <div role="alert" className="flex flex-col items-center gap-3 px-6 py-12 text-center">
+          <CircleAlert className="size-6 text-destructive" aria-hidden="true" />
+          <div>
+            <p className="text-sm font-medium">{t('analytics.loadFailedTitle')}</p>
+            <p className="mt-1 text-sm text-muted-foreground">{t('analytics.loadFailedDescription')}</p>
+          </div>
+          <Button variant="outline" size="sm" onClick={() => void retryLoad()} disabled={retrying}>
+            {retrying && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
+            {t('errors.tryAgain')}
+          </Button>
+        </div>
+      ) : (
       <div className="space-y-6">
         {/* Summary stats */}
         <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-4 gap-3">
@@ -1235,8 +1293,10 @@ export default function AnalyticsPage() {
           )}
         </div>
       </div>
+      )}
 
       <RequestDetailDialog requestId={detailId} onClose={() => setDetailId(null)} />
+      {wrappedStatus?.active === true && <WrappedDialog open={wrappedOpen} onOpenChange={setWrappedOpen} />}
     </div>
   )
 }

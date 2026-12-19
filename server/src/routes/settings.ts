@@ -1,8 +1,10 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { getUnifiedApiKey, regenerateUnifiedKey, getSetting, setSetting, getDb } from '../db/index.js';
-import { applyProxyUrl, applyProxyMode, applyProxyEnabled, applyProxyBypass, applyFetchRelayToken, encodeFetchRelayToken, isProxyActive, getProxyUrl, getProxyMode, getFetchRelayToken, isProxyEnabled, getProxyBypassPlatforms, probeProxyUrl, fetchRelayUrlError, DEFAULT_PROXY_PROBE_TARGET, PROXY_MODES, PROXY_SCHEMES } from '../lib/proxy.js';
+import { applyProxyUrl, applyProxyMode, applyProxyEnabled, applyProxyBypass, applyFetchRelayToken, encodeFetchRelayToken, isProxyActive, getProxyUrl, getProxyUrlSource, getProxyMode, getFetchRelayToken, isProxyEnabled, getProxyBypassPlatforms, probeProxyUrl, fetchRelayUrlError, DEFAULT_PROXY_PROBE_TARGET, PROXY_MODES, PROXY_SCHEMES } from '../lib/proxy.js';
 import { getProvider } from '../providers/index.js';
+import { passesReauth } from '../lib/reauth.js';
+import { assessProxyUrl } from '../lib/url-guard.js';
 import type { Platform } from '@freellmapi/shared/types.js';
 import type { ProxyMode } from '@freellmapi/shared/types.js';
 import { getSavedFusionConfig, setSavedFusionConfig, savedFusionConfigSchema, getFusionMaxK } from '../services/fusion.js';
@@ -33,6 +35,12 @@ import {
   UNIFIED_MAX_TOKENS_AUTO,
   unifiedMaxTokensCap,
 } from '../lib/sampling-params.js';
+import {
+  SYSTEM_DATE_MODES,
+  getSystemDateMode,
+  setSystemDateMode,
+} from '../lib/system-date.js';
+import { isModelsReadyOnlyDefault, setModelsReadyOnlyDefault } from '../services/model-listing.js';
 
 export const settingsRouter = Router();
 
@@ -60,7 +68,7 @@ settingsRouter.put('/update-check', (req: Request, res: Response) => {
   if (!parsed.success) {
     res.status(400).json({
       error: {
-        message: `Invalid update check setting: ${parsed.error.errors.map(error => error.message).join(', ')}`,
+        message: `Invalid update check setting: ${parsed.error.issues.map(error => error.message).join(', ')}`,
         type: 'invalid_request_error',
       },
     });
@@ -70,6 +78,55 @@ settingsRouter.put('/update-check', (req: Request, res: Response) => {
   res.json({ enabled: isAutoUpdateCheckEnabled() });
 });
 
+// Ready-only default for GET /v1/models (#2051). Off unless the operator turns
+// it on, so the full catalog (#289) stays the default for new installations.
+// When on, a listing request that names no filter of its own gets only what
+// can take a request right now; see services/model-listing.ts.
+const modelsReadyOnlySchema = z.object({ enabled: z.boolean() }).strict();
+
+settingsRouter.get('/models-ready-only', (_req: Request, res: Response) => {
+  res.json({ enabled: isModelsReadyOnlyDefault() });
+});
+
+settingsRouter.put('/models-ready-only', (req: Request, res: Response) => {
+  const parsed = modelsReadyOnlySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        message: `Invalid ready-only models setting: ${parsed.error.issues.map(error => error.message).join(', ')}`,
+        type: 'invalid_request_error',
+      },
+    });
+    return;
+  }
+  res.json({ enabled: setModelsReadyOnlyDefault(parsed.data.enabled) });
+});
+
+// Opt-in system-date injection into outbound system prompts (#1931).
+// 'off' (default) preserves prompt-cache stability; 'web_search' injects
+// Current date: YYYY-MM-DD (UTC) only when web search tools/context are
+// present; 'always' injects on every chat request (unless the caller's system
+// prompt already states a date).
+const systemDateSchema = z.object({ mode: z.enum(SYSTEM_DATE_MODES) }).strict();
+
+settingsRouter.get('/system-date', (_req: Request, res: Response) => {
+  res.json({ mode: getSystemDateMode() });
+});
+
+settingsRouter.put('/system-date', (req: Request, res: Response) => {
+  const parsed = systemDateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: {
+        message: `Invalid system date setting: ${parsed.error.issues.map(error => error.message).join(', ')}`,
+        type: 'invalid_request_error',
+      },
+    });
+    return;
+  }
+  res.json({ mode: setSystemDateMode(parsed.data.mode) });
+});
+
 settingsRouter.get('/compression', (_req: Request, res: Response) => {
   res.json(getCompressionConfig());
 });
@@ -77,7 +134,7 @@ settingsRouter.get('/compression', (_req: Request, res: Response) => {
 settingsRouter.put('/compression', (req: Request, res: Response) => {
   const parsed = compressionUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors
+    const detail = parsed.error.issues
       .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
       .slice(0, 5)
       .join(', ');
@@ -106,7 +163,7 @@ const unifyPutSchema = z.object({
 settingsRouter.put('/unify', (req: Request, res: Response) => {
   const parsed = unifyPutSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
+    const detail = parsed.error.issues.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
     res.status(400).json({ error: { message: `Invalid unify settings: ${detail}`, type: 'invalid_request_error' } });
     return;
   }
@@ -125,7 +182,7 @@ settingsRouter.get('/fusion', (_req: Request, res: Response) => {
 settingsRouter.put('/fusion', (req: Request, res: Response) => {
   const parsed = savedFusionConfigSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
+    const detail = parsed.error.issues.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
     res.status(400).json({ error: { message: `Invalid fusion config: ${detail}`, type: 'invalid_request_error' } });
     return;
   }
@@ -169,8 +226,8 @@ settingsRouter.put('/anthropic-map', (req: Request, res: Response) => {
   try {
     res.json({ map: setClaudeModelMap(req.body) });
   } catch (err: any) {
-    const detail = err?.errors
-      ? err.errors.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
+    const detail = err?.issues
+      ? err.issues.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
       : (err?.message ?? 'invalid');
     res.status(400).json({ error: { message: `Invalid anthropic model map: ${detail}`, type: 'invalid_request_error' } });
   }
@@ -184,8 +241,8 @@ settingsRouter.put('/gemini-map', (req: Request, res: Response) => {
   try {
     res.json({ map: setGeminiModelMap(req.body) });
   } catch (err: any) {
-    const detail = err?.errors
-      ? err.errors.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
+    const detail = err?.issues
+      ? err.issues.map((e: any) => (e.path?.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ')
       : (err?.message ?? 'invalid');
     res.status(400).json({ error: { message: `Invalid Gemini model map: ${detail}`, type: 'invalid_request_error' } });
   }
@@ -208,7 +265,7 @@ settingsRouter.put('/agent-compatibility', (req: Request, res: Response) => {
   if (!parsed.success) {
     res.status(400).json({
       error: {
-        message: `Invalid agent compatibility settings: ${parsed.error.errors.map(error => error.message).join(', ')}`,
+        message: `Invalid agent compatibility settings: ${parsed.error.issues.map(error => error.message).join(', ')}`,
         type: 'invalid_request_error',
       },
     });
@@ -282,7 +339,7 @@ const outputLimitPutSchema = z.object({
 settingsRouter.put('/output-limit', (req: Request, res: Response) => {
   const parsed = outputLimitPutSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors
+    const detail = parsed.error.issues
       .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
       .slice(0, 5)
       .join(', ');
@@ -357,7 +414,7 @@ const headroomPutSchema = z.object({
 settingsRouter.put('/headroom', (req: Request, res: Response) => {
   const parsed = headroomPutSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors
+    const detail = parsed.error.issues
       .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
       .slice(0, 5)
       .join(', ');
@@ -457,7 +514,7 @@ settingsRouter.put('/provider-moment-attribution', (req: Request, res: Response)
 settingsRouter.put('/guardrails', (req: Request, res: Response) => {
   const parsed = guardrailsPutSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
+    const detail = parsed.error.issues.map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message)).slice(0, 5).join(', ');
     res.status(400).json({ error: { message: `Invalid guardrail settings: ${detail}`, type: 'invalid_request_error' } });
     return;
   }
@@ -484,16 +541,27 @@ settingsRouter.post('/api-key/regenerate', (_req: Request, res: Response) => {
   res.json({ apiKey: newKey });
 });
 
-// Get the proxy settings
-settingsRouter.get('/proxy', (_req: Request, res: Response) => {
-  res.json({
+// The proxy settings as the dashboard shows them. `proxyUrl` is the proxy in
+// effect (kept for older clients); `storedProxyUrl` is only what the dashboard
+// saved, and `proxySource` says where the effective one comes from. A form
+// that saved `proxyUrl` back would pin an inherited HTTPS_PROXY, ALL_PROXY or
+// OS proxy as the dashboard setting (#2384).
+function proxySettingsBody() {
+  return {
     proxyUrl: getProxyUrl(),
+    storedProxyUrl: (getSetting('proxy_url') ?? '').trim(),
+    proxySource: getProxyUrlSource(),
     proxyMode: getProxyMode(),
     fetchRelayTokenConfigured: Boolean(getFetchRelayToken()),
     enabled: isProxyEnabled(),
     bypassPlatforms: getProxyBypassPlatforms(),
     active: isProxyActive(),
-  });
+  };
+}
+
+// Get the proxy settings
+settingsRouter.get('/proxy', (_req: Request, res: Response) => {
+  res.json(proxySettingsBody());
 });
 
 // A forward proxy only tunnels the TLS session, so plain http to the proxy is
@@ -516,7 +584,18 @@ function proxyUrlError(proxyUrl: string, proxyMode: ProxyMode): string | undefin
 }
 
 // Set the proxy settings. Accepts partial updates.
-settingsRouter.put('/proxy', (req: Request, res: Response) => {
+// Refuse a dashboard-supplied proxy or relay URL on a blocked address class
+// (cloud metadata, link-local; loopback/private when
+// FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set). Sends the 400 and returns false.
+async function proxyAddressAllowed(proxyUrl: string, res: Response): Promise<boolean> {
+  if (!proxyUrl) return true;
+  const verdict = await assessProxyUrl(proxyUrl);
+  if (verdict.allowed) return true;
+  res.status(400).json({ error: { message: `Proxy URL is not allowed: ${verdict.reason}`, type: 'invalid_request_error' } });
+  return false;
+}
+
+settingsRouter.put('/proxy', async (req: Request, res: Response) => {
   const { proxyUrl, proxyMode, fetchRelayToken, enabled, bypassPlatforms } = req.body as {
     proxyUrl?: string;
     proxyMode?: ProxyMode;
@@ -543,6 +622,19 @@ settingsRouter.put('/proxy', (req: Request, res: Response) => {
     if (urlError) {
       res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
       return;
+    }
+
+    // A new proxy URL or mode decides where every provider request, with its
+    // API key, goes next. In fetch-relay mode the relay reads the key in the
+    // clear. So this needs the password, like a key export does: a stolen
+    // session must not be able to point the keys at its own relay. Saving the
+    // same URL and mode again (the form sends both), or clearing the URL,
+    // needs nothing.
+    const urlChanges = typeof proxyUrl === 'string' && nextUrl !== '' && nextUrl !== getProxyUrl();
+    const modeChanges = proxyMode !== undefined && proxyMode !== getProxyMode();
+    if (urlChanges || modeChanges) {
+      if (typeof proxyUrl === 'string' && !(await proxyAddressAllowed(nextUrl, res))) return;
+      if (!passesReauth(req, res, 'change the proxy')) return;
     }
   }
 
@@ -581,14 +673,7 @@ settingsRouter.put('/proxy', (req: Request, res: Response) => {
     applyProxyBypass(csv);
   }
 
-  res.json({
-    proxyUrl: getProxyUrl(),
-    proxyMode: getProxyMode(),
-    fetchRelayTokenConfigured: Boolean(getFetchRelayToken()),
-    enabled: isProxyEnabled(),
-    bypassPlatforms: getProxyBypassPlatforms(),
-    active: isProxyActive(),
-  });
+  res.json(proxySettingsBody());
 });
 
 // Test proxy connectivity WITHOUT saving (#863). The dashboard's "Test" button
@@ -651,6 +736,10 @@ settingsRouter.post('/proxy/test', async (req: Request, res: Response) => {
     res.status(400).json({ error: { message: urlError, type: 'invalid_request_error' } });
     return;
   }
+  // The probe reports reachability and latency for the host it is given, so a
+  // draft URL gets the same address policy as a saved one. The saved or
+  // env-inherited proxy (no draft in the body) is the operator's own setting.
+  if ((proxyUrl ?? '').trim() && !(await proxyAddressAllowed(url, res))) return;
   const result = await probeProxyUrl(proxyUrl, {
     targetUrl: proxyProbeTarget(),
     mode,

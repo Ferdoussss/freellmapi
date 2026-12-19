@@ -14,10 +14,12 @@ import {
   messageChars,
   textContent,
 } from './helpers.js';
+import { dedupSourceIndexes } from './engines/dedup.js';
 import { getRegisteredEngines } from './registry.js';
 import { recordCompressionStats } from './stats.js';
 import type {
   CompressRequestOptions,
+  CompressionEngineConfig,
   CompressionMode,
   CompressionRequestStats,
   CompressionResult,
@@ -159,12 +161,15 @@ export function compressRequest(
         trustProjectFilters: config.trustProjectFilters,
       });
       if (!validated.success) throw new Error(`Invalid ${engine.id} configuration`);
+      // A lossy engine also leaves alone the kept copy of any block that dedup
+      // replaced with a marker elsewhere: the marker has no content, so
+      // rewriting the kept copy would remove the block everywhere (#2244).
       const frozenMessageIndexes = engine.lossless
         ? stableFrozen
-        : new Set([...stableFrozen, ...cacheFrozen]);
+        : new Set([...stableFrozen, ...cacheFrozen, ...dedupSourceIndexes(current)]);
       const result = engine.apply({
         messages: current,
-        config: validated.data,
+        config: validated.data as CompressionEngineConfig,
         context: {
           mode,
           tools: options.tools,

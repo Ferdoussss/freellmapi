@@ -1,6 +1,7 @@
 import { useMemo, useState, type FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '@/lib/api'
+import { invalidateSearchQueries } from '@/lib/search'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogClose, DialogPopup, DialogTitle } from '@/components/ui/dialog'
 import { FieldError } from '@/components/ui/field-error'
@@ -9,9 +10,10 @@ import { Label } from '@/components/ui/label'
 import { X } from 'lucide-react'
 import type { ApiKey } from '../../../../shared/types'
 import { useI18n } from '@/i18n'
-import { PLATFORMS } from './shared'
+import { PLATFORMS, SpecialistKeyHelp } from './shared'
 import { GroupLabelField } from './group-label-field'
 import { capUsage } from './cap-usage'
+import { ReauthDialog, needsReauth, reauthHeaders } from './reauth-dialog'
 
 type UpdateBody = {
   label?: string
@@ -107,7 +109,8 @@ export function EditKeyDialog({
   const [proxyUrl, setProxyUrl] = useState('')
   const [clearProxy, setClearProxy] = useState(false)
 
-  const needsAccountId = apiKey.platform === 'cloudflare'
+  const speechFlow = apiKey.platform === 'speechflow'
+  const needsAccountId = speechFlow || apiKey.platform === 'cloudflare'
   // Every row takes a credential, including the anonymous row of a
   // key-optional platform (Kilo, OVH, AI Horde): a real key replaces the
   // sentinel there (#1331).
@@ -131,11 +134,19 @@ export function EditKeyDialog({
   const proxyChanged = Boolean(proxyUrl.trim()) || clearProxy
   const hasChanges = label !== apiKey.label || Boolean(credential) || requestCapChanged || tokenCapChanged || groupLabelChanged || proxyChanged
 
+  // Pointing a stored key at a new proxy needs the password again (the server
+  // answers 403): the change is held here while the password dialog is open.
+  const [reauthBody, setReauthBody] = useState<UpdateBody | null>(null)
+
   const updateKey = useMutation({
-    mutationFn: (body: UpdateBody) =>
-      apiFetch(`/api/keys/${apiKey.id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+    mutationFn: ({ body, password }: { body: UpdateBody; password?: string }) =>
+      apiFetch(`/api/keys/${apiKey.id}`, { method: 'PATCH', body: JSON.stringify(body), headers: reauthHeaders(password) }),
+    onError: (err, { body, password }) => {
+      if (needsReauth(err) && password === undefined) setReauthBody(body)
+    },
     onSuccess: () => {
-      for (const key of ['keys', 'health']) queryClient.invalidateQueries({ queryKey: [key] })
+      for (const key of ['keys', 'health', 'fallback']) queryClient.invalidateQueries({ queryKey: [key] })
+      invalidateSearchQueries(queryClient)
       onOpenChange(false)
     },
   })
@@ -155,11 +166,12 @@ export function EditKeyDialog({
     if (groupLabelChanged) body.groupLabel = groupLabel.trim()
     // '' clears the override; a typed URL replaces it (and wins over Remove).
     if (proxyChanged) body.proxyUrl = proxyUrl.trim()
-    if (Object.keys(body).length > 0) updateKey.mutate(body)
+    if (Object.keys(body).length > 0) updateKey.mutate({ body })
     else onOpenChange(false)
   }
 
   return (
+    <>
     <Dialog open onOpenChange={onOpenChange}>
       <DialogPopup maxWidth="max-w-lg">
         <div className="mb-4 flex items-center justify-between gap-4">
@@ -202,17 +214,18 @@ export function EditKeyDialog({
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <Label className="text-xs" htmlFor="edit-key-value">
-                {needsAccountId ? t('keys.apiToken') : t('keys.customApiKey')}
+                {speechFlow ? 'keySecret' : needsAccountId ? t('keys.apiToken') : t('keys.customApiKey')}
               </Label>
               {!apiKey.keyless && (
                 <code className="font-mono text-[11px] text-muted-foreground">{apiKey.maskedKey}</code>
               )}
             </div>
+            <SpecialistKeyHelp platform={apiKey.platform} />
             {needsAccountId && (
               <Input
                 value={accountId}
                 onChange={e => setAccountId(e.target.value)}
-                placeholder={t('keys.accountId')}
+                placeholder={speechFlow ? 'keyId' : t('keys.accountId')}
                 className="font-mono text-xs"
                 aria-invalid={attempted && Boolean(credentialError)}
               />
@@ -223,13 +236,13 @@ export function EditKeyDialog({
               autoComplete="new-password"
               value={apiKeyValue}
               onChange={e => setApiKeyValue(e.target.value)}
-              placeholder={apiKey.keyless ? t('keys.keyOptionalPlaceholder') : (needsAccountId ? t('keys.bearerTokenPlaceholder') : t('keys.pasteKeyPlaceholder'))}
+              placeholder={apiKey.keyless ? t('keys.keyOptionalPlaceholder') : (speechFlow ? 'keySecret' : needsAccountId ? t('keys.bearerTokenPlaceholder') : t('keys.pasteKeyPlaceholder'))}
               className="font-mono text-xs"
               aria-invalid={attempted && Boolean(credentialError)}
             />
             {attempted && <FieldError error={credentialError} />}
             <p className="text-[11px] text-muted-foreground">
-              {apiKey.keyless ? t('keys.keyOptionalHint') : t('keys.editCredentialHint')}
+              {apiKey.platform === 'hfspaces' ? t('keys.spacesTokenHint') : apiKey.keyless ? t('keys.keyOptionalHint') : t('keys.editCredentialHint')}
             </p>
           </div>
 
@@ -319,7 +332,7 @@ export function EditKeyDialog({
             ) : null}
           </details>
 
-          {updateKey.isError && (
+          {updateKey.isError && !needsReauth(updateKey.error) && (
             <p className="text-xs text-destructive">{(updateKey.error as Error).message}</p>
           )}
 
@@ -334,5 +347,13 @@ export function EditKeyDialog({
         </form>
       </DialogPopup>
     </Dialog>
+    {reauthBody && (
+      <ReauthDialog
+        title={t('auth.reauthProxyTitle')}
+        onConfirm={async password => { await updateKey.mutateAsync({ body: reauthBody, password: password ?? '' }) }}
+        onOpenChange={open => { if (!open) setReauthBody(null) }}
+      />
+    )}
+    </>
   )
 }

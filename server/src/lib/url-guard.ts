@@ -118,6 +118,12 @@ function classifyIpv6(ip: string): AddressClass {
   if (h0 === 0x64 && h1 === 0xff9b && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) {
     return classifyIpv4(embedded);
   }
+  // NAT64 local-use prefix (64:ff9b:1::/48, RFC 8215): an operator carves a
+  // translation prefix out of it, so the third hextet is non-zero, but the
+  // IPv4 address is still in the last 32 bits.
+  if (h0 === 0x64 && h1 === 0xff9b && h2 === 1) {
+    return classifyIpv4(embedded);
+  }
   if (AWS_IMDS_V6.every((h, i) => h === hextets[i])) return 'metadata';
   if ((h0 & 0xffc0) === 0xfe80) return 'link-local'; // fe80::/10
   if ((h0 & 0xfe00) === 0xfc00) return 'private'; // fc00::/7 (ULA)
@@ -184,6 +190,13 @@ export interface AssessOptions {
   resolve?: (hostname: string) => Promise<string[]>;
   // Overrides the env flag; when true, loopback/private addresses are blocked.
   blockPrivate?: boolean;
+  // What to do when the hostname cannot be resolved (lookup error or no
+  // addresses). Defaults to blocking: a request-time check that cannot classify
+  // the target must not let the fetch go ahead and resolve it on its own
+  // (#1875). Only the save-time checks in routes/keys.ts pass true, so a LAN
+  // host that is offline right now can still be stored; every request to it is
+  // checked again, and blocked until it resolves.
+  allowUnresolved?: boolean;
 }
 
 async function defaultResolve(hostname: string): Promise<string[]> {
@@ -213,7 +226,10 @@ export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}
   // WHATWG URL canonicalises decimal/hex/octal IPv4 forms (http://2852039166/
   // parses to hostname 169.254.169.254), so classifying url.hostname covers
   // those encodings too. IPv6 literals arrive bracketed — strip for net.isIP.
-  const hostname = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  // A trailing dot (`metadata.google.internal.`) is the same name as the FQDN
+  // without it, so strip it before the denylist match, as
+  // isLoopbackOrPrivateHostname does.
+  const hostname = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
 
   if (METADATA_HOSTNAMES.has(hostname)) {
     return { allowed: false, reason: 'cloud metadata endpoints are not reachable through custom providers' };
@@ -222,15 +238,23 @@ export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}
   let addresses: string[];
   if (net.isIP(hostname)) {
     addresses = [hostname];
+  } else if (hostname === 'localhost' || hostname.endsWith('.localhost')) {
+    // RFC 6761 §6.3: every *.localhost name is loopback. Many resolvers (glibc
+    // without nss-myhostname, minimal containers) do not answer for subdomains
+    // like ollama.localhost, so classify by name rather than block as
+    // "unresolved". The private-address check below still applies.
+    addresses = ['127.0.0.1', '::1'];
   } else {
     try {
       addresses = await (opts.resolve ?? defaultResolve)(hostname);
     } catch {
-      // Unresolvable now may resolve later (device not on the LAN yet, DNS
-      // hiccup). Saving is harmless — the request-time check runs again.
-      return { allowed: true };
+      addresses = [];
     }
-    if (addresses.length === 0) return { allowed: true };
+    if (addresses.length === 0) {
+      return opts.allowUnresolved
+        ? { allowed: true }
+        : { allowed: false, reason: `could not resolve ${hostname}, so its address could not be checked` };
+    }
   }
 
   const blockPrivate = opts.blockPrivate ?? blockPrivateEnabled();
@@ -245,7 +269,7 @@ export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}
     if (blockPrivate && (cls === 'loopback' || cls === 'private')) {
       return {
         allowed: false,
-        reason: `resolves to a private address (${address}) and FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set`,
+        reason: `resolves to a private address (${address})${opts.blockPrivate === undefined ? ' and FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set' : ''}`,
       };
     }
   }
@@ -263,4 +287,34 @@ export async function assertProviderUrlAllowed(rawUrl: string): Promise<void> {
   if (!verdict.allowed) {
     throw new Error(`Custom provider URL blocked: ${verdict.reason}`);
   }
+}
+
+/**
+ * Save-time and probe-time check for an outbound proxy or Fetch Relay URL (the
+ * global setting and a per-key override). Every provider request goes through
+ * that host, so it gets the same address policy as a custom provider base_url:
+ * cloud metadata and link-local are always refused, loopback and private
+ * ranges only when FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set. Any proxy scheme
+ * (socks5, socks4, ...) is accepted here; the scheme itself is checked by the
+ * proxy validators. An unresolvable name is allowed, as for base_url saves: the
+ * proxy agent then fails to connect, which is no reach into the network.
+ * Proxies configured through env variables are not checked: the operator set
+ * them, not a dashboard session.
+ */
+export async function assessProxyUrl(rawUrl: string, opts: AssessOptions = {}): Promise<UrlAssessment> {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return { allowed: false, reason: 'not a valid URL' };
+  }
+  if (!url.hostname) return { allowed: false, reason: 'the URL names no host' };
+  const verdict = await assessProviderUrl(`http://${url.host}/`, { allowUnresolved: true, ...opts });
+  if (verdict.allowed) return verdict;
+  return {
+    allowed: false,
+    reason: verdict.reason === 'cloud metadata endpoints are not reachable through custom providers'
+      ? 'cloud metadata endpoints cannot be used as a proxy'
+      : verdict.reason,
+  };
 }

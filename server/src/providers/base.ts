@@ -4,12 +4,14 @@ import type {
   ChatCompletionChunk,
   ChatToolDefinition,
   ChatToolChoice,
+  KeyCheckUnavailableReason,
   Platform,
 } from '@freellmapi/shared/types.js';
 import type { QuotaObservationContext } from '../services/provider-quota.js';
 import type { ExtendedSamplingOptions } from '../lib/sampling-params.js';
 import { proxyFetch } from '../lib/proxy.js';
 import { providerTimeoutMs, streamStallTimeoutMs } from '../lib/provider-timeout.js';
+import { currentUpstreamWatch } from '../lib/upstream-watch.js';
 import { extractThinkTagsFromStream } from '../lib/think-tags.js';
 
 /** A provider HTTP error carrying the upstream status and, when the provider
@@ -19,6 +21,7 @@ import { extractThinkTagsFromStream } from '../lib/think-tags.js';
 export interface ProviderHttpError extends Error {
   status?: number;
   retryAfterMs?: number;
+  providerRejection?: 'upstream' | 'request' | 'model';
   /** Explicit daily-window violation from structured upstream quota details. */
   dailyQuotaExhausted?: boolean;
 }
@@ -35,7 +38,9 @@ const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 export function parseRetryAfterMs(value: string | null | undefined): number | undefined {
   if (!value) return undefined;
   const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) return Math.min(Number(trimmed) * 1000, MAX_RETRY_AFTER_MS);
+  // Delta-seconds, fractional ones too: Date.parse('1.5') reads as a date in 2001 and would
+  // turn a 1.5 s back-off into an immediate retry.
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) return Math.min(Math.round(Number(trimmed) * 1000), MAX_RETRY_AFTER_MS);
   const when = Date.parse(trimmed);
   if (!Number.isNaN(when)) {
     return Math.min(Math.max(0, when - Date.now()), MAX_RETRY_AFTER_MS);
@@ -152,15 +157,23 @@ function safeStringify(value: unknown): string {
 export function providerHttpError(res: Response, message: string, body?: unknown): ProviderHttpError {
   const err = new Error(message) as ProviderHttpError;
   err.status = res.status;
+  err.providerRejection = 'upstream';
   const retryAfterMs = parseRetryAfterMs(res.headers?.get('retry-after')) ?? parseStatedRetryMs(body);
   if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
   return err;
+}
+
+/** An adapter cannot serve this request or model, though another route may. */
+export function providerRequestError(message: string, kind: 'request' | 'model'): ProviderHttpError {
+  return Object.assign(new Error(message), { status: 400, providerRejection: kind });
 }
 
 // Extended sampling knobs (top_k, seed, penalties, logit_bias, logprobs,
 // response_format…) ride along via ExtendedSamplingOptions; adapters forward
 // them per the platform policy in lib/sampling-params.ts.
 export interface CompletionOptions extends ExtendedSamplingOptions {
+  /** Internal: pseudonymous authenticated principal for explicitly requested sponsored chat. */
+  kadoSubject?: string;
   model?: string;
   temperature?: number;
   max_tokens?: number;
@@ -186,6 +199,19 @@ export interface CompletionOptions extends ExtendedSamplingOptions {
    * finish. Composed with the per-attempt timeout in fetchWithTimeout; never
    * serialized into the request body. */
   signal?: AbortSignal;
+  /**
+   * Anthropic compatibility metadata from a `/v1/messages` caller (#1589):
+   * the request's `safeguards` field and `anthropic-beta` header, carried
+   * with the request through the routing loop so a future Anthropic-native
+   * upstream adapter can forward them. OpenAI-compatible adapters MUST NOT
+   * serialize this into the outbound body — strict upstreams 400 on unknown
+   * top-level fields — so it is kept out of the request payload by
+   * construction (providers build the body from known fields only).
+   */
+  anthropicCompat?: {
+    safeguards?: unknown;
+    anthropicBeta?: string;
+  };
 }
 
 /** Per-call abort/timeout wiring for fetchWithTimeout. */
@@ -234,6 +260,28 @@ export abstract class BaseProvider {
    * the platform "configured", and the provider omits the Authorization header
    * on outgoing requests. Defaults to false; set by subclasses. */
   keyless = false;
+
+  /** Whether this built-in platform can serve chat completions (#1741). Search,
+   * speech and decision integrations register so their keys pool and
+   * health-check like every other platform, but their adapters refuse chat.
+   * False lets POST /api/models reject chat registrations up front and keeps
+   * the router from walking a chain entry that can only ever fail. Defaults to
+   * true; overridden by subclasses. */
+  readonly supportsChat: boolean = true;
+
+  /** Upstream API request base URL for this provider when it has a single
+   *  stable endpoint URL (#2020). Returns null when a provider has no single
+   *  URL or embeds secret credential parts in the path. */
+  get apiBaseUrl(): string | null {
+    return null;
+  }
+
+  /** Per-key override hook for providers whose host depends on the key
+   *  (e.g. Zhipu global vs domestic console, Parallel MCP vs REST). Never
+   *  embed secret credential material in the returned URL. */
+  getApiBaseUrl(_apiKey?: string): string | null {
+    return this.apiBaseUrl;
+  }
 
   abstract chatCompletion(
     apiKey: string,
@@ -284,6 +332,15 @@ export abstract class BaseProvider {
    * (markKeyHealthyFromRequest) instead of by a probe. */
   get supportsKeyValidation(): boolean {
     return true;
+  }
+
+  /** Why this provider's keys are never probed, or null when they are (#1545).
+   * Most providers without a key check simply have none that spends nothing
+   * ('quota'); a provider that disallows automated checks overrides this with
+   * 'forbidden'. The dashboard shows it as neutral information, never as an
+   * error: the key routes normally and turns healthy on its first request. */
+  get keyCheckUnavailableReason(): KeyCheckUnavailableReason | null {
+    return this.supportsKeyValidation ? null : 'quota';
   }
 
   /** Whether the scheduled health pass may re-validate this provider's keys
@@ -444,6 +501,35 @@ export abstract class BaseProvider {
   }
 
   /**
+   * The watchdog every streaming body reader shares, whatever its frame format
+   * (SSE in readSseStream, Gemini's frames in google.ts, Puter's NDJSON): the
+   * first read gets the first-byte budget (#584), every later read the
+   * mid-stream stall budget (#553), and the fallback loop's silent-window watch
+   * (#1960) is told the stream opened and sees every non-empty read as activity.
+   * `chatTimeoutMs` is the timeout the adapter gave fetchWithTimeout for this
+   * request. The fetch for a stream must use 'headers' bounds: a whole-request
+   * deadline would cut a healthy stream that is still sending tokens.
+   */
+  protected watchedStreamRead(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    chatTimeoutMs: number,
+    stallTimeoutMs: number = streamStallTimeoutMs(this.platform),
+  ): () => ReturnType<ReadableStreamDefaultReader<Uint8Array>['read']> {
+    const firstByteMs = this.firstByteBudgetMs(chatTimeoutMs, stallTimeoutMs);
+    let awaitingFirstByte = true;
+    const watch = currentUpstreamWatch();
+    watch?.opened(chatTimeoutMs);
+    return async () => {
+      const result = awaitingFirstByte
+        ? await this.readWithStallTimeout(() => reader.read(), firstByteMs, this.firstByteTimeoutMessage(firstByteMs))
+        : await this.readWithStallTimeout(() => reader.read(), stallTimeoutMs);
+      awaitingFirstByte = false;
+      if (!result.done && result.value && result.value.byteLength > 0) watch?.activity();
+      return result;
+    };
+  }
+
+  /**
    * Shared SSE reader for OpenAI-wire streaming endpoints (#231 audit).
    *
    * Hardened against the upstream failure modes observed live:
@@ -494,19 +580,17 @@ export abstract class BaseProvider {
     // adapters that never tuned either stay on max(15s-or-env, stall) — i.e.
     // exactly the stall budget they had before.
     const chatTimeoutMs = opts?.firstByteTimeoutMs ?? providerTimeoutMs(this.platform, 15000);
-    const firstByteMs = this.firstByteBudgetMs(chatTimeoutMs, inactivityTimeoutMs);
 
     const decoder = new TextDecoder();
     let buffer = '';
     let sawFinishReason = false;
-    let awaitingFirstByte = true;
+    // First-byte grace, stall watchdog and the fallback silent-window watch
+    // (#1960), shared with the adapters that parse their own frames.
+    const read = this.watchedStreamRead(reader, chatTimeoutMs, inactivityTimeoutMs);
 
     try {
       while (true) {
-        const { done, value } = awaitingFirstByte
-          ? await this.readWithStallTimeout(() => reader.read(), firstByteMs, this.firstByteTimeoutMessage(firstByteMs))
-          : await this.readWithStallTimeout(() => reader.read(), inactivityTimeoutMs);
-        awaitingFirstByte = false;
+        const { done, value } = await read();
         if (done) break;
 
         buffer += decoder.decode(value, { stream: true });

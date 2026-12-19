@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { tools } from './tools.js';
+import { applyGeneratedFiles, renderFile } from './config-files.js';
 import type { GenerateContext } from './types.js';
 
 // Pinning ctx.detectedClient is not enough: tools.ts falls back to a live
@@ -21,8 +23,10 @@ vi.mock('./detect.js', () => ({
 // output is stable everywhere.
 beforeEach(() => {
   vi.stubEnv('XDG_CONFIG_HOME', '');
+  vi.stubEnv('XDG_DATA_HOME', '');
   vi.stubEnv('MIMOCODE_HOME', '');
   vi.stubEnv('DSH_HOME', '');
+  vi.stubEnv('GOOSE_PATH_ROOT', '');
   vi.stubEnv('OPENCLAW_HOME', '');
   vi.stubEnv('OPENCLAW_STATE_DIR', '');
   vi.stubEnv('OPENCLAW_CONFIG_PATH', '');
@@ -31,7 +35,10 @@ beforeEach(() => {
   vi.stubEnv('REASONIX_HOME', '');
   // Reasonix keeps its home under %APPDATA% on Windows instead of ~/.reasonix;
   // pin it so asPosix can map that home back to the POSIX golden (#1392).
-  if (process.platform === 'win32') vi.stubEnv('APPDATA', WIN_APPDATA);
+  if (process.platform === 'win32') {
+    vi.stubEnv('APPDATA', WIN_APPDATA);
+    vi.stubEnv('LOCALAPPDATA', 'C:\\Users\\tester\\AppData\\Local');
+  }
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -68,7 +75,11 @@ const context: GenerateContext = {
 const WIN_APPDATA = 'C:\\Users\\tester\\AppData\\Roaming';
 function asPosix(p: string): string {
   if (process.platform !== 'win32') return p;
-  return p.replaceAll('\\', '/').replace('C:/Users/tester/AppData/Roaming/reasonix', '/home/tester/.reasonix');
+  return p.replaceAll('\\', '/')
+    .replace('C:/Users/tester/AppData/Local/hermes', '/home/tester/.hermes')
+    .replace('C:/Users/tester/AppData/Roaming/Block/goose/config', '/home/tester/.config/goose')
+    .replace('C:/Users/tester/AppData/Roaming/reasonix', '/home/tester/.reasonix')
+    .replace('C:/Users/tester/AppData/Roaming/zero', '/home/tester/.config/zero');
 }
 
 // Snapshots embed the generated file paths verbatim; normalize them so the
@@ -112,6 +123,20 @@ describe('tool generators', () => {
     });
   }
 
+  it('sizes Claude Code to auto\'s window by default and to the largest on --context-window max (#2122)', () => {
+    const pool: GenerateContext = {
+      ...context,
+      models: [{ id: 'auto', name: 'Auto', available: true, context_window: 104_857, max_context_window: 838_860 }, ...context.models],
+    };
+    const claude = tools.find(tool => tool.id === 'claude')!;
+    const standard = claude.generate(pool);
+    expect((standard.files[0].value as { env: Record<string, string> }).env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('104857');
+    expect(standard.notes.join('\n')).toContain('--context-window max');
+    const largest = claude.generate({ ...pool, contextWindow: 'max' });
+    expect((largest.files[0].value as { env: Record<string, string> }).env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('838860');
+    expect(largest.notes.join('\n')).not.toContain('--context-window max');
+  });
+
   it('honours an explicit --model instead of the default-model heuristic', () => {
     // `--model` was parsed into CliOptions and then dropped: it never reached
     // GenerateContext, so `setup-claude --model X` wrote whatever
@@ -139,7 +164,7 @@ describe('tool generators', () => {
   it('writes named Codex profiles as [profiles.NAME] inside config.toml', () => {
     const generation = tools.find(tool => tool.id === 'codex')!
       .generate({ ...context, profile: 'work' });
-    expect(generation.files).toHaveLength(1);
+    expect(generation.files).toHaveLength(2);
     const file = generation.files[0];
     // Codex only reads ~/.codex/config.toml; per-profile files are ignored.
     expect(asPosix(file.path)).toBe('/home/tester/.codex/config.toml');
@@ -151,6 +176,45 @@ describe('tool generators', () => {
     expect(file.content!.split('\n').findIndex(line => line.startsWith('model =')))
       .toBeGreaterThan(file.content!.split('\n').indexOf('[profiles.work]'));
     expect(generation.notes.join('\n')).toContain('codex --profile work');
+  });
+
+  it('stores the Codex key in ~/.codex/.env so env_key resolves without an export', () => {
+    // Without this file Codex (CLI, IDE and the ChatGPT desktop app) fails with
+    // "Missing environment variable: `FREELLMAPI_API_KEY`".
+    const [config, env] = tools.find(tool => tool.id === 'codex')!.generate(context).files;
+    expect(config.content).toContain('env_key = "FREELLMAPI_API_KEY"');
+    expect(config.content).not.toContain('freellmapi-test-key');
+    expect({ ...env, path: asPosix(env.path) }).toEqual({
+      path: '/home/tester/.codex/.env',
+      format: 'env',
+      sensitive: true,
+      content: 'FREELLMAPI_API_KEY=freellmapi-test-key\n',
+    });
+  });
+
+  it('writes Codex config.toml and .env under $CODEX_HOME when set', () => {
+    const codexHome = path.join(os.tmpdir(), 'codex-home');
+    const generation = tools.find(tool => tool.id === 'codex')!.generate({ ...context, codexHome });
+    expect(generation.files.map(file => file.path)).toEqual([
+      path.join(codexHome, 'config.toml'),
+      path.join(codexHome, '.env'),
+    ]);
+    expect(generation.notes.join('\n')).toContain(path.join(codexHome, '.env'));
+  });
+
+  it('keeps other .env lines, writes 0600 and replaces the Codex key on re-run', () => {
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'freellmapi-codex-'));
+    try {
+      const envPath = path.join(codexHome, '.env');
+      fs.writeFileSync(envPath, '# mine\nOTHER=keep\nFREELLMAPI_API_KEY=old\n', { mode: 0o644 });
+      const codex = tools.find(tool => tool.id === 'codex')!;
+      applyGeneratedFiles(codex.generate({ ...context, codexHome }).files, false);
+      applyGeneratedFiles(codex.generate({ ...context, codexHome, apiKey: 'new-key' }).files, false);
+      expect(fs.readFileSync(envPath, 'utf8')).toBe('# mine\nOTHER=keep\nFREELLMAPI_API_KEY=new-key\n');
+      if (process.platform !== 'win32') expect(fs.statSync(envPath).mode & 0o777).toBe(0o600);
+    } finally {
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    }
   });
 
   it('generates Cline current provider settings with repeatable selection', () => {
@@ -282,6 +346,86 @@ describe('tool generators', () => {
     }
   });
 
+  it('stores the OpenCode key as a literal in the config and in auth.json, never as an env placeholder', () => {
+    // An `{env:FREELLMAPI_API_KEY}` placeholder only works when the process
+    // making the request inherits the variable; unset, it resolves to an empty
+    // key that also overrides a key stored with `/connect`. OpenCode 2.4+ no
+    // longer reads auth.json for a custom provider, so the key must also be a
+    // literal provider option (read by every version); auth.json stays for
+    // older versions and `/connect`.
+    const { files } = tools.find(tool => tool.id === 'opencode')!.generate(context);
+    const [config, auth] = files;
+    expect(asPosix(config.path)).toBe('/home/tester/.config/opencode/opencode.json');
+    expect(asPosix(auth.path)).toBe('/home/tester/.local/share/opencode/auth.json');
+    expect(auth.sensitive).toBe(true);
+    expect(auth.value).toEqual({ freellmapi: { type: 'api', key: 'freellmapi-test-key' } });
+    expect(config.sensitive).toBe(true);
+    expect((config.value as any).provider.freellmapi.options.apiKey).toBe('freellmapi-test-key');
+    expect(JSON.stringify(config.value)).not.toContain('{env:');
+
+    // Re-running over a config an older CLI wrote retires the placeholder and
+    // leaves the user's other providers and settings alone.
+    const previous = JSON.stringify({
+      theme: 'dark',
+      provider: {
+        other: { options: { apiKey: 'keep-me' } },
+        freellmapi: { options: { baseURL: 'http://old/v1', apiKey: '{env:FREELLMAPI_API_KEY}' } },
+      },
+    });
+    const merged = JSON.parse(renderFile(config, previous));
+    expect(merged.theme).toBe('dark');
+    expect(merged.provider.other.options.apiKey).toBe('keep-me');
+    expect(merged.provider.freellmapi.options).toEqual({ baseURL: 'http://localhost:3000/v1', apiKey: 'freellmapi-test-key' });
+
+    // auth.json is shared with every provider OpenCode has credentials for.
+    const existingAuth = JSON.stringify({ anthropic: { type: 'oauth', refresh: 'r' } });
+    expect(JSON.parse(renderFile(auth, existingAuth))).toEqual({
+      anthropic: { type: 'oauth', refresh: 'r' },
+      freellmapi: { type: 'api', key: 'freellmapi-test-key' },
+    });
+  });
+
+  it('clears a stale FreeLLMAPI key from the other OpenCode config files', () => {
+    // A key in opencode.jsonc, config.json or a home-folder project config
+    // beats auth.json, so Connect reported success while every request got
+    // "Invalid API key". Those files lose our provider's apiKey/baseURL only;
+    // files that do not set them are not touched.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-stale-'));
+    try {
+      vi.stubEnv('XDG_CONFIG_HOME', '');
+      vi.stubEnv('XDG_DATA_HOME', '');
+      const dir = path.join(home, '.config', 'opencode');
+      fs.mkdirSync(dir, { recursive: true });
+      const jsonc = path.join(dir, 'opencode.jsonc');
+      fs.writeFileSync(jsonc, '{\n  // mine\n  "theme": "dark",\n  "provider": { "freellmapi": { "options": { "apiKey": "fla_old", "timeout": 5 } } }\n}\n');
+      fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ theme: 'light' }));
+      const project = path.join(home, 'opencode.json');
+      fs.writeFileSync(project, JSON.stringify({ provider: { freellmapi: { options: { apiKey: '{env:FREELLMAPI_API_KEY}', baseURL: 'http://127.0.0.1:3001/v1' } } } }));
+
+      const { files } = tools.find(tool => tool.id === 'opencode')!.generate({ ...context, homeDir: home });
+      expect(files.map(file => file.path).slice(2).sort()).toEqual([project, jsonc].sort());
+
+      const cleanedJsonc = renderFile(files.find(file => file.path === jsonc)!, fs.readFileSync(jsonc, 'utf8'));
+      expect(cleanedJsonc).toContain('// mine');
+      expect(cleanedJsonc).not.toContain('fla_old');
+      expect(cleanedJsonc).toContain('"timeout": 5');
+      const cleanedProject = JSON.parse(renderFile(files.find(file => file.path === project)!, fs.readFileSync(project, 'utf8')));
+      expect(cleanedProject.provider.freellmapi.options).toEqual({});
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('puts the OpenCode files under XDG_CONFIG_HOME / XDG_DATA_HOME when set', () => {
+    vi.stubEnv('XDG_CONFIG_HOME', '/xdg/config');
+    vi.stubEnv('XDG_DATA_HOME', '/xdg/data');
+    const { files } = tools.find(tool => tool.id === 'opencode')!.generate(context);
+    expect(files.map(file => asPosix(file.path))).toEqual([
+      '/xdg/config/opencode/opencode.json',
+      '/xdg/data/opencode/auth.json',
+    ]);
+  });
+
   it('keeps `auto` in the OpenCode, Crush and Goose rosters when it is the default', () => {
     // OpenCode resolves `freellmapi/auto` only if `auto` is a declared model,
     // and Crush's `models.large` must name a listed model; with `auto` in the
@@ -348,7 +492,10 @@ describe('tool generators', () => {
   it('declares a complete DeepSeek Harness route and claims the default model', () => {
     const dsh = tools.find(tool => tool.id === 'dsh')!;
     const generation = dsh.generate(context);
-    const [settings, env] = generation.files;
+    const [settings, env, patch] = generation.files;
+    expect(asPosix(patch.path)).toBe('/home/tester/.dsh/cordis.patch.yml');
+    expect(patch.format).toBe('yaml-entries');
+    expect(patch.value).toEqual(settings.value);
     expect(asPosix(settings.path)).toBe('/home/tester/.dsh/settings.yaml');
     expect(settings.format).toBe('yaml');
     const value = settings.value as {
@@ -666,24 +813,114 @@ describe('tool generators', () => {
     expect(provider.providerName).toBe('FreeLLMAPI (Work Box)');
   });
 
-  it('writes AtomCode as default_provider plus a typed [providers.freellmapi] table', () => {
-    // AtomCode ignores a bare `[provider]` table: it looks up the table named
-    // by the root `default_provider` key, and only a `type = "openai"` table
-    // speaks the OpenAI-compatible wire. `context_window` is its own key.
+  it('writes Zero as an openai-compatible provider in ~/.config/zero/config.json', () => {
+    const [config] = tools.find(tool => tool.id === 'zero')!.generate(context).files;
+    expect(asPosix(config.path)).toBe('/home/tester/.config/zero/config.json');
+    expect(config.format).toBe('json');
+    expect(config.sensitive).toBe(true);
+    const value = config.value as {
+      activeProvider?: string;
+      providers: { name: string; provider: string; baseURL: string; apiKey: string; model: string; description: string }[];
+    };
+    expect(value.activeProvider).toBe('freellmapi');
+    expect(value.providers).toEqual([{
+      name: 'freellmapi',
+      provider: 'openai-compatible',
+      baseURL: 'http://localhost:3000/v1',
+      apiKey: 'freellmapi-test-key',
+      model: 'fast-coder',
+      description: 'FreeLLMAPI',
+    }]);
+    expect(config.arrays?.providers).toEqual({ ownedBy: { name: 'freellmapi' } });
+
+    const existing = JSON.stringify({
+      activeProvider: 'personal',
+      providers: [
+        { name: 'personal', provider: 'openai', model: 'gpt-4o' },
+        { name: 'freellmapi', provider: 'openai-compatible', baseURL: 'http://old/v1', apiKey: 'old', model: 'old' },
+      ],
+    }, null, 2);
+    const merged = JSON.parse(renderFile(config, existing));
+    expect(merged.activeProvider).toBe('freellmapi');
+    expect(merged.providers).toHaveLength(2);
+    expect(merged.providers[0]).toEqual({ name: 'personal', provider: 'openai', model: 'gpt-4o' });
+    expect(merged.providers[1].baseURL).toBe('http://localhost:3000/v1');
+    expect(renderFile(config, renderFile(config, existing))).toBe(renderFile(config, existing));
+  });
+
+  it('follows XDG_CONFIG_HOME and keeps activeProvider untouched for named Zero profiles', () => {
+    vi.stubEnv('XDG_CONFIG_HOME', '/srv/xdg');
+    const [config] = tools.find(tool => tool.id === 'zero')!.generate({ ...context, profile: 'Work Box' }).files;
+    if (process.platform !== 'win32') {
+      expect(asPosix(config.path)).toBe('/srv/xdg/zero/config.json');
+    }
+    const value = config.value as { activeProvider?: string; providers: { name: string; description: string }[] };
+    expect(value.activeProvider).toBeUndefined();
+    expect(value.providers[0].name).toBe('freellmapi-work-box');
+    expect(value.providers[0].description).toBe('FreeLLMAPI (Work Box)');
+  });
+
+  it('prints Dyad custom provider values without touching its database (#1913)', () => {
+    const tool = tools.find(entry => entry.id === 'dyad')!;
+    expect(tool.configType).toBe('guide');
+    const generation = tool.generate({ ...context, url: 'http://localhost:3000/' });
+    // Dyad's providers live in its SQLite DB and its keys in the OS keychain.
+    expect(generation.files).toEqual([]);
+    // Dyad appends /models and /chat/completions to the base URL as typed.
+    expect(generation.notes).toContain('API Base URL: http://localhost:3000/v1');
+    expect(generation.notes.join('\n')).toContain('freellmapi-test-key');
+    expect(generation.notes.join('\n')).toContain('Model ID fast-coder');
+  });
+
+  it('writes AtomCode account and model tables with a root default_model', () => {
     const [config] = tools.find(tool => tool.id === 'atomcode')!.generate(context).files;
     expect(asPosix(config.path)).toBe('/home/tester/.atomcode/config.toml');
     expect(config.format).toBe('toml');
     expect(config.sensitive).toBe(true);
     const lines = (config.content ?? '').split('\n');
-    expect(lines[0]).toBe('default_provider = "freellmapi"');
-    expect(lines).toContain('[providers.freellmapi]');
-    expect(lines.indexOf('[providers.freellmapi]')).toBeGreaterThan(0);
-    expect(lines).toContain('type = "openai"');
+    expect(lines[0]).toBe('default_model = "freellmapi"');
+    expect(lines).toContain('[provider_accounts.freellmapi]');
+    expect(lines).toContain('provider = "openai"');
     expect(lines).toContain('base_url = "http://localhost:3000/v1"');
     expect(lines).toContain('api_key = "freellmapi-test-key"');
+    expect(lines).toContain('[models.freellmapi]');
+    expect(lines).toContain('account = "freellmapi"');
     expect(lines).toContain('model = "fast-coder"');
     expect(lines).toContain('context_window = 131072');
-    expect(config.content).not.toContain('[provider]');
+    expect(config.content).not.toContain('default_provider');
+  });
+
+  it('switches an existing AtomCode default without removing unrelated configuration', () => {
+    const [config] = tools.find(tool => tool.id === 'atomcode')!.generate({
+      ...context, requestedModelId: 'reasoning-model', url: 'http://localhost:3000/v1',
+    }).files;
+    const existing = [
+      'default_model = "personal"',
+      'default_provider = "legacy"',
+      '[models.personal]',
+      'account = "personal"',
+      'model = "keep-model"',
+      '[provider_accounts.personal]',
+      'provider = "openai"',
+      'api_key = "keep-key"',
+      '[models.freellmapi]',
+      'model = "stale-model"',
+      '[provider_accounts.freellmapi]',
+      'api_key = "stale-key"',
+    ].join('\n');
+    const merged = renderFile(config, existing);
+    const lines = merged.split('\n');
+    const firstTable = lines.findIndex(line => line.startsWith('['));
+    expect(lines.slice(0, firstTable)).toContain('default_model = "freellmapi"');
+    expect(merged.match(/^default_model =/gm)).toHaveLength(1);
+    expect(merged).toContain('default_provider = "legacy"');
+    expect(merged).toContain('[models.personal]\naccount = "personal"\nmodel = "keep-model"');
+    expect(merged).toContain('[provider_accounts.personal]\nprovider = "openai"\napi_key = "keep-key"');
+    expect(merged).toContain('model = "reasoning-model"');
+    expect(merged).toContain('context_window = 262144');
+    expect(merged).toContain('base_url = "http://localhost:3000/v1"');
+    expect(merged).not.toContain('stale-');
+    expect(renderFile(config, merged)).toBe(merged);
   });
 
   it('uses /v1 for every OpenAI-compatible generated base URL', () => {

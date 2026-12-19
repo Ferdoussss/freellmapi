@@ -19,6 +19,7 @@ import { Boxes, ChevronDown, Search, X } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useI18n } from '@/i18n'
 import { apiFetch } from '@/lib/api'
+import { toast } from '@/lib/toast'
 import {
   buildGroups,
   clampRankToIndex,
@@ -40,6 +41,7 @@ import { CustomWeightsPopover } from '@/components/custom-weights-popover'
 import { EmptyState } from '@/components/empty-state'
 import { GettingStarted } from '@/components/getting-started'
 import { GroupHeaderCells, ModelTableHead, SortableGroupRow } from '@/components/model-table'
+import { useModelOnSort } from '@/lib/model-sort'
 import { TableSkeleton } from '@/components/ui/skeleton'
 import { TokenUsageBar } from '@/components/token-usage-bar'
 import { PageHeader } from '@/components/page-header'
@@ -148,6 +150,9 @@ export default function FallbackPage() {
   const { data: tokenUsage } = useQuery<TokenUsageData>({
     queryKey: ['fallback', 'token-usage'],
     queryFn: () => apiFetch('/api/fallback/token-usage'),
+    // Proxy traffic moves the used figures without any dashboard mutation to
+    // invalidate this query, so poll it like the routing table (#2030).
+    refetchInterval: 30_000,
   })
 
   const { data: routing } = useQuery<RoutingData>({
@@ -169,12 +174,54 @@ export default function FallbackPage() {
     [rateLimitUsage],
   )
 
+  // Pinned to the chain the edits were made against (?profile=), like the
+  // switches below: if another tab or the API activates a different chain while
+  // this page is open, Save must not write this chain's order into that one.
   const saveMutation = useMutation({
-    mutationFn: (data: { modelDbId: number; priority: number; enabled: boolean }[]) =>
-      apiFetch('/api/fallback', { method: 'PUT', body: JSON.stringify(data) }),
+    mutationFn: ({ profileId, items }: { profileId: number | null; items: { modelDbId: number; priority: number; enabled: boolean }[] }) =>
+      apiFetch(profileId != null ? `/api/fallback?profile=${profileId}` : '/api/fallback', { method: 'PUT', body: JSON.stringify(items) }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['fallback'] })
       setLocalEntries(null)
+    },
+  })
+
+  // Per-model "On" switches persist immediately (#2024), like the switches on a
+  // model's own page. Only the toggled rows are sent, at their SAVED priority:
+  // PUT /api/fallback upserts row by row, so a partial list leaves the rest of
+  // the chain alone, and an unsaved reorder or bulk edit stays staged behind the
+  // Save bar instead of being committed by an unrelated click. Each write is
+  // pinned to the chain it was made against (?profile=, as the read is since
+  // #1047) and they run one at a time, so rapid clicks on one switch land in
+  // click order; the table refetches only once the last one settles, so an
+  // early response cannot repaint over a later click.
+  const toggleQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const pendingTogglesRef = useRef(0)
+  const toggleMutation = useMutation({
+    mutationFn: ({ profileId, items }: {
+      profileId: number | null
+      items: { modelDbId: number; priority: number; enabled: boolean }[]
+    }) => {
+      const url = profileId != null ? `/api/fallback?profile=${profileId}` : '/api/fallback'
+      const run = () => apiFetch(url, { method: 'PUT', body: JSON.stringify(items) })
+      const queued = toggleQueueRef.current.then(run, run)
+      toggleQueueRef.current = queued.catch(() => {})
+      return queued
+    },
+    onMutate: () => { pendingTogglesRef.current += 1 },
+    onError: (err: Error, { profileId, items }) => {
+      // Put the failed switches back (unless a later click already moved them),
+      // in the cache and in any staged edit, so Save cannot resend them.
+      const failed = new Map(items.map(i => [i.modelDbId, i.enabled]))
+      const revert = (list: FallbackEntry[]) => list.map(e =>
+        failed.get(e.modelDbId) === e.enabled ? { ...e, enabled: !e.enabled } : e)
+      queryClient.setQueryData<FallbackEntry[]>(['fallback', 'chain', profileId], old => (old ? revert(old) : old))
+      setStaged(prev => (prev && prev.profileId === profileId ? { ...prev, entries: revert(prev.entries) } : prev))
+      if (err?.message) toast.error(err.message)
+    },
+    onSettled: () => {
+      pendingTogglesRef.current = Math.max(0, pendingTogglesRef.current - 1)
+      if (pendingTogglesRef.current === 0) queryClient.invalidateQueries({ queryKey: ['fallback'] })
     },
   })
 
@@ -190,6 +237,15 @@ export default function FallbackPage() {
   })
 
   const strategy: RoutingStrategy = routing?.strategy ?? 'balanced'
+  // PUT /fallback/routing needs the strategy with every option change. Until
+  // the routing query has answered, the only value at hand is the 'balanced'
+  // placeholder above, and sending it would reset the real strategy (#2384).
+  // So the option controls wait for the real one.
+  const routingLoaded = routing !== undefined
+  const saveOption = (option: Omit<Parameters<typeof strategyMutation.mutate>[0], 'strategy'>) => {
+    if (!routing) return
+    strategyMutation.mutate({ strategy: routing.strategy, ...option })
+  }
   const keySelection: KeySelectionStrategy = routing?.keySelectionStrategy ?? 'auto'
   const isManual = strategy === 'priority'
 
@@ -221,7 +277,10 @@ export default function FallbackPage() {
   )
 
   function handleSave() {
-    saveMutation.mutate(allEntries.map(e => ({ modelDbId: e.modelDbId, priority: e.priority, enabled: e.enabled })))
+    saveMutation.mutate({
+      profileId: staged?.profileId ?? activeProfileId,
+      items: allEntries.map(e => ({ modelDbId: e.modelDbId, priority: e.priority, enabled: e.enabled })),
+    })
   }
 
   function toggleOptions() {
@@ -252,13 +311,17 @@ export default function FallbackPage() {
     if (query && !groupMatchesQuery(g, query)) return false
     return true
   }), [orderedGroups, filterVision, filterTools, minContext, query])
-  const draggable = isManual && !filtersActive
+  // Sorting by the On column (#2162) only reorders the view: ranks and the
+  // saved chain are untouched. Like filtering, it turns drag-to-reorder off,
+  // since dragging within a re-sorted list would not map onto the chain.
+  const { sort: modelSort, toggle: toggleModelSort, sorted: sortedGroups } = useModelOnSort(orderedGroups, visibleGroups)
+  const draggable = isManual && !filtersActive && !modelSort
 
   // Progressive rendering: grow the row budget whenever the sentinel below the
   // table scrolls near the viewport (drag autoscroll extends it too).
   const [renderLimit, setRenderLimit] = useState(RENDER_CHUNK)
-  const renderedGroups = visibleGroups.slice(0, renderLimit)
-  const hasMoreRows = visibleGroups.length > renderLimit
+  const renderedGroups = sortedGroups.slice(0, renderLimit)
+  const hasMoreRows = sortedGroups.length > renderLimit
   const sentinelRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!hasMoreRows) return
@@ -283,15 +346,26 @@ export default function FallbackPage() {
 
   function handleGroupToggle(memberIds: number[], enabled: boolean) {
     const ids = new Set(memberIds)
-    setLocalEntries(allEntries.map(e => (ids.has(e.modelDbId) ? { ...e, enabled } : e)))
+    const flip = (list: FallbackEntry[]) => list.map(e => (ids.has(e.modelDbId) ? { ...e, enabled } : e))
+    const queryKey = ['fallback', 'chain', activeProfileId]
+    // A refetch already in flight would land the pre-click rows over the switch.
+    void queryClient.cancelQueries({ queryKey })
+    queryClient.setQueryData<FallbackEntry[]>(queryKey, old => (old ? flip(old) : old))
+    if (localEntries) setLocalEntries(flip(localEntries))
+    toggleMutation.mutate({
+      profileId: activeProfileId,
+      items: entries
+        .filter(e => ids.has(e.modelDbId))
+        .map(e => ({ modelDbId: e.modelDbId, priority: e.priority, enabled })),
+    })
   }
 
   // Bulk on/off over what is currently on screen (#895). Curating a chain by
   // hand means turning most of the catalog off, which one row at a time over
   // 200 models nobody does. It deliberately follows the filters: "search groq,
   // disable all" is the useful gesture, and touching hidden rows would be a
-  // surprise. Like every other edit here it stages into localEntries and waits
-  // for Save.
+  // surprise. Unlike a single switch (#2024) it stages into localEntries and
+  // waits for Save, so a stray click cannot rewrite the whole chain at once.
   const visibleMemberIds = visibleGroups.flatMap(g => g.members.map(m => m.modelDbId))
   const visibleEnabledCount = visibleGroups.filter(g => g.members.some(m => m.enabled)).length
 
@@ -450,28 +524,30 @@ export default function FallbackPage() {
                 <span>{t('strategies.keySelection')}</span>
                 <select
                   value={keySelection}
-                  disabled={strategyMutation.isPending}
-                  onChange={e => strategyMutation.mutate({ strategy, keySelectionStrategy: e.target.value as KeySelectionStrategy })}
+                  disabled={strategyMutation.isPending || !routingLoaded}
+                  onChange={e => saveOption({ keySelectionStrategy: e.target.value as KeySelectionStrategy })}
                   className="rounded-lg border bg-background px-2 py-1.5 text-xs text-foreground"
                 >
                   <option value="auto">{t('strategies.keySelectionAuto')}</option>
                   <option value="least-remaining">{t('strategies.keySelectionLeastRemaining')}</option>
+                  <option value="round-robin">{t('strategies.keySelectionRoundRobin')}</option>
                 </select>
                 <Tooltip text={t('strategies.keySelectionHint')}>
                   <span className="cursor-help underline decoration-dotted underline-offset-2">?</span>
                 </Tooltip>
               </label>
 
-              {/* Cooldown ceiling (#952). Caps the router's OWN bench guesses
-                  (escalation ladder, 402/403 day benches); provider-stated
-                  retry times are never shortened. Shown in every mode: the
-                  ladder runs regardless of how models are ranked. */}
+              {/* Cooldown ceiling (#952). Caps the router's OWN rate-limit
+                  bench guesses (the escalation ladder); provider-stated retry
+                  times and the 402/403 day benches are never shortened
+                  (#2400). Shown in every mode: the ladder runs regardless of
+                  how models are ranked. */}
               <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
                 <span>{t('strategies.cooldownCeiling')}</span>
                 <select
                   value={routing?.cooldownCeilingMs == null ? '' : String(routing.cooldownCeilingMs)}
-                  disabled={strategyMutation.isPending}
-                  onChange={e => strategyMutation.mutate({ strategy, cooldownCeilingMs: e.target.value === '' ? null : Number(e.target.value) })}
+                  disabled={strategyMutation.isPending || !routingLoaded}
+                  onChange={e => saveOption({ cooldownCeilingMs: e.target.value === '' ? null : Number(e.target.value) })}
                   className="rounded-lg border bg-background px-2 py-1.5 text-xs text-foreground"
                 >
                   <option value="">{t('strategies.cooldownCeilingDefault')}</option>
@@ -493,8 +569,8 @@ export default function FallbackPage() {
                   <input
                     type="checkbox"
                     checked={routing?.exploreEnabled ?? false}
-                    disabled={strategyMutation.isPending}
-                    onChange={e => strategyMutation.mutate({ strategy, exploreEnabled: e.target.checked })}
+                    disabled={strategyMutation.isPending || !routingLoaded}
+                    onChange={e => saveOption({ exploreEnabled: e.target.checked })}
                     className="size-3.5 accent-foreground"
                   />
                   <span>{t('strategies.explore')}</span>
@@ -513,7 +589,7 @@ export default function FallbackPage() {
                   routing={routing}
                   strategy={strategy}
                   saving={strategyMutation.isPending}
-                  onSave={p => strategyMutation.mutate({ strategy, ...p })}
+                  onSave={p => saveOption(p)}
                 />
               )}
 
@@ -643,38 +719,37 @@ export default function FallbackPage() {
                   <Button variant="outline" size="sm" onClick={clearFilters}>{t('models.clearFilters')}</Button>
                 }
               />
-            ) : draggable ? (
+            ) : (
+              // One wrapper for both modes: the header stays mounted when the On
+              // sort flips `draggable`, so keyboard focus stays on its button.
               <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleGroupedDragEnd}>
                 <div className="rounded-2xl border overflow-x-auto">
                   <table className="w-full text-sm">
-                    <ModelTableHead />
-                    <SortableContext items={renderedGroups.map(g => `grp:${g.key}`)} strategy={verticalListSortingStrategy}>
+                    <ModelTableHead sort={modelSort} onToggleSort={toggleModelSort} />
+                    {draggable ? (
+                      <SortableContext items={renderedGroups.map(g => `grp:${g.key}`)} strategy={verticalListSortingStrategy}>
+                        <tbody>
+                          {renderedGroups.map(g => (
+                            <SortableGroupRow key={g.key} group={g} rank={rankByKey.get(g.key) ?? 0} editableRank onMoveRank={r => handleMoveGroupRank(g.key, r)} onToggleGroup={handleGroupToggle} allRows={rows} rateUsage={rateUsageByModel} />
+                          ))}
+                        </tbody>
+                      </SortableContext>
+                    ) : (
                       <tbody>
                         {renderedGroups.map(g => (
-                          <SortableGroupRow key={g.key} group={g} rank={rankByKey.get(g.key) ?? 0} editableRank onMoveRank={r => handleMoveGroupRank(g.key, r)} onToggleGroup={handleGroupToggle} allRows={rows} rateUsage={rateUsageByModel} />
+                          <tr
+                            key={g.key}
+                            onClick={() => navigate(`/models/chat/${encodeURIComponent(g.members[0].canonicalId ?? g.members[0].modelId)}`)}
+                            className={`group/row border-b last:border-0 cursor-pointer transition-colors hover:[&>td]:bg-muted/50 [&>td:first-child]:rounded-l-lg [&>td:last-child]:rounded-r-lg ${g.members.some(m => m.enabled) ? (isGroupDepleted(g.members, rateUsageByModel) ? 'opacity-60' : '') : 'opacity-50'}`}
+                          >
+                            <GroupHeaderCells group={g} rank={rankByKey.get(g.key) ?? 0} onToggleGroup={handleGroupToggle} allRows={rows} rateUsage={rateUsageByModel} />
+                          </tr>
                         ))}
                       </tbody>
-                    </SortableContext>
+                    )}
                   </table>
                 </div>
               </DndContext>
-            ) : (
-              <div className="rounded-2xl border overflow-x-auto">
-                <table className="w-full text-sm">
-                  <ModelTableHead />
-                  <tbody>
-                    {renderedGroups.map(g => (
-                      <tr
-                        key={g.key}
-                        onClick={() => navigate(`/models/chat/${encodeURIComponent(g.members[0].canonicalId ?? g.members[0].modelId)}`)}
-                        className={`group/row border-b last:border-0 cursor-pointer transition-colors hover:[&>td]:bg-muted/50 [&>td:first-child]:rounded-l-lg [&>td:last-child]:rounded-r-lg ${g.members.some(m => m.enabled) ? (isGroupDepleted(g.members, rateUsageByModel) ? 'opacity-60' : '') : 'opacity-50'}`}
-                      >
-                        <GroupHeaderCells group={g} rank={rankByKey.get(g.key) ?? 0} onToggleGroup={handleGroupToggle} allRows={rows} rateUsage={rateUsageByModel} />
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
             )}
 
             {/* Invisible sentinel: when it nears the viewport the next row chunk

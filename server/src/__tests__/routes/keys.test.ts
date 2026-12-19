@@ -93,6 +93,13 @@ describe('Keys API', () => {
     expect(body.maskedKey).toContain('...');
   });
 
+  it.each(['typecast', 'cartesia', 'silvr'])('adds a %s key without seeding fresh catalog models', async platform => {
+    const { status, body } = await request(app, 'POST', '/api/keys', { platform, key: 'synthetic-voice-key' });
+    expect(status).toBe(201); expect(body.platform).toBe(platform);
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM models WHERE platform=?').get(platform)).toEqual({ n: 0 });
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM media_models WHERE platform=?').get(platform)).toEqual({ n: 0 });
+  });
+
   it('GET /api/keys returns the created key', async () => {
     // First create a key
     await request(app, 'POST', '/api/keys', {
@@ -104,6 +111,24 @@ describe('Keys API', () => {
     expect(status).toBe(200);
     expect(body).toHaveLength(1);
     expect(body[0].platform).toBe('groq');
+  });
+
+  it('GET /api/keys exposes verificationBasis (#1516, display-only)', async () => {
+    // A fresh key has never been verified, so the basis is null; once a real
+    // request upgrades it, the same row reads 'inference_verified'.
+    await request(app, 'POST', '/api/keys', {
+      platform: 'groq',
+      key: 'gsk_test123456789',
+    });
+
+    const first = await request(app, 'GET', '/api/keys');
+    expect(first.status).toBe(200);
+    expect(first.body).toHaveLength(1);
+    expect(first.body[0].verificationBasis).toBeNull();
+
+    getDb().prepare("UPDATE api_keys SET verification_basis = 'inference_verified'").run();
+    const second = await request(app, 'GET', '/api/keys');
+    expect(second.body[0].verificationBasis).toBe('inference_verified');
   });
 
   it('POST /api/keys warns when the platform has no catalog models yet (#438)', async () => {
@@ -217,7 +242,7 @@ describe('Keys API', () => {
     expect(status).toBe(400);
   });
 
-  it.each(['freeai', 'inferbase', 'simplellm', 'aclide', 'speka', 'electronhub', 'experiential', 'router9', 'septor', 'clod', 'speechify', 'blaze', 'lucidity', 'airforce', 'dreamprompting', 'waterfall', 'logfare'])('accepts a %s key without seeding gated model rows', async platform => {
+  it.each(['varosity', 'freeinference', 'novai', 'nabh', 'freeai', 'inferbase', 'simplellm', 'aclide', 'speka', 'electronhub', 'experiential', 'router9', 'septor', 'clod', 'speechify', 'blaze', 'lucidity', 'airforce', 'dreamprompting', 'waterfall', 'logfare'])('accepts a %s key without seeding gated model rows', async platform => {
     const { status, body } = await request(app, 'POST', '/api/keys', {
       platform, key: 'not-a-real-test-key-12345', label: 'Gateway test',
     });
@@ -232,6 +257,15 @@ describe('Keys API', () => {
       platform: 'groq',
     });
     expect(status).toBe(400);
+  });
+
+  it('accepts a local FreeTTS key without seeding chat or tier-gated audio rows', async () => {
+    const { status, body } = await request(app, 'POST', '/api/keys', {
+      platform: 'freetts', key: 'ft_live_synthetic_key_not_real', label: 'Personal TTS',
+    });
+    expect(status).toBe(201); expect(body.platform).toBe('freetts'); expect(body.modelsAvailable).toBe(0);
+    expect(getDb().prepare("SELECT COUNT(*) AS n FROM models WHERE platform='freetts'").get()).toEqual({ n: 0 });
+    expect(getDb().prepare("SELECT COUNT(*) AS n FROM media_models WHERE platform='freetts'").get()).toEqual({ n: 0 });
   });
 
   it('DELETE /api/keys/:id removes a key', async () => {
@@ -369,6 +403,50 @@ describe('Keys API', () => {
     expect(status).toBe(200);
     const updated = getDb().prepare('SELECT * FROM api_keys WHERE id = ?').get(created.id) as any;
     expect(decrypt(updated.encrypted_key, updated.iv, updated.auth_tag)).toBe('new-account:new-token');
+  });
+
+  // #2384: the dashboard's edit dialog sends only the JamAI PAT. The stored
+  // project id must survive, or the saved key can no longer authenticate.
+  it('PATCH /api/keys/:id keeps the JamAI project id when only a new PAT is sent', async () => {
+    const { body: created } = await request(app, 'POST', '/api/keys', {
+      platform: 'jamai', key: 'proj_alpha123:jamai_pat_oldsecret456',
+    });
+    const read = () => {
+      const row = getDb().prepare('SELECT * FROM api_keys WHERE id = ?').get(created.id) as any;
+      return decrypt(row.encrypted_key, row.iv, row.auth_tag);
+    };
+
+    const patOnly = await request(app, 'PATCH', `/api/keys/${created.id}`, { key: 'jamai_pat_newsecret789' });
+    expect(patOnly.status).toBe(200);
+    expect(read()).toBe('proj_alpha123:jamai_pat_newsecret789');
+    expect(patOnly.body.maskedKey).not.toContain('newsecret789');
+
+    // A complete credential is stored as sent, project id included.
+    const full = await request(app, 'PATCH', `/api/keys/${created.id}`, { key: 'proj_beta456:jamai_pat_other000' });
+    expect(full.status).toBe(200);
+    expect(read()).toBe('proj_beta456:jamai_pat_other000');
+  });
+
+  it('PATCH /api/keys/:id refuses an incomplete JamAI key instead of storing it broken', async () => {
+    const { body: created } = await request(app, 'POST', '/api/keys', {
+      platform: 'jamai', key: 'proj_alpha123:jamai_pat_oldsecret456', label: 'Original',
+    });
+    for (const key of ['proj_only999', 'proj_alpha123:', ':jamai_pat_x', 'not-a-pat']) {
+      const { status, body } = await request(app, 'PATCH', `/api/keys/${created.id}`, { key, label: 'Changed' });
+      expect(status).toBe(400);
+      expect(body.error.message).toContain('JamAI');
+    }
+    const row = getDb().prepare('SELECT * FROM api_keys WHERE id = ?').get(created.id) as any;
+    expect(decrypt(row.encrypted_key, row.iv, row.auth_tag)).toBe('proj_alpha123:jamai_pat_oldsecret456');
+    expect(row.label).toBe('Original');
+
+    // A stored value with no project id (saved by the old bug) has nothing to
+    // keep, so a bare PAT is refused with the format, not stored broken again.
+    const { body: broken } = await request(app, 'POST', '/api/keys', { platform: 'jamai', key: 'jamai_pat_lonely111' });
+    const retry = await request(app, 'PATCH', `/api/keys/${broken.id}`, { key: 'jamai_pat_lonely222' });
+    expect(retry.status).toBe(400);
+    const fixed = await request(app, 'PATCH', `/api/keys/${broken.id}`, { key: 'proj_gamma789:jamai_pat_lonely222' });
+    expect(fixed.status).toBe(200);
   });
 
   it('PATCH /api/keys/:id leaves health state alone when the submitted key is unchanged', async () => {

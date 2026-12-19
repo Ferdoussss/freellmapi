@@ -9,6 +9,8 @@ import { contentToString, contentHasImage } from '../lib/content.js';
 import { extractThinkFromMessage } from '../lib/think-tags.js';
 import { recordQuotaObservationsFromResponse, type QuotaObservationContext } from '../services/provider-quota.js';
 import { providerTimeoutMs } from '../lib/provider-timeout.js';
+import { estimateInputTokens } from '../lib/content.js';
+import { startCloudflareCall, type CloudflareNeuronCall } from '../services/cloudflare-neurons.js';
 
 /**
  * Cloudflare Workers AI provider.
@@ -23,6 +25,21 @@ import { providerTimeoutMs } from '../lib/provider-timeout.js';
 const CHAT_TIMEOUT_MS = providerTimeoutMs('cloudflare', 60_000);
 const GLM_47_FLASH_TIMEOUT_MS = 200_000;
 
+// Workers AI's OpenAI-compatible endpoint sends a token that is a bare number
+// as a JSON number: a streamed "2024" arrives as `"delta":{"content":2}`,
+// `{"content":0}`, `{"content":2}`, `{"content":4}` (seen live 18 Dec 2026 on
+// @cf/qwen/qwen2.5-coder-32b-instruct). The OpenAI contract, and every reader
+// downstream (Playground, Anthropic and Responses translation, proxy text
+// capture), expects a string, so those digits were dropped and maths or code
+// came out wrong. Turn number and boolean content back into its text here, at
+// the one place Cloudflare chunks enter the gateway.
+function textifyScalarContent(m: { content?: unknown; reasoning_content?: unknown }): void {
+  for (const field of ['content', 'reasoning_content'] as const) {
+    const v = m[field];
+    if (typeof v === 'number' || typeof v === 'boolean') m[field] = String(v);
+  }
+}
+
 export class CloudflareProvider extends BaseProvider {
   readonly platform = 'cloudflare' as const;
   readonly name = 'Cloudflare Workers AI';
@@ -33,6 +50,16 @@ export class CloudflareProvider extends BaseProvider {
     return modelId === '@cf/zai-org/glm-4.7-flash'
       ? Math.max(CHAT_TIMEOUT_MS, GLM_47_FLASH_TIMEOUT_MS)
       : CHAT_TIMEOUT_MS;
+  }
+
+  // Charge the call's estimated neurons before it goes out (#neurons): on
+  // Workers Paid nothing upstream stops a run once the free 10K/day is gone,
+  // so the meter does. Throws the Free plan's own "daily free allocation" 429
+  // when the account has no room left, which benches the account until
+  // midnight UTC through the ordinary failure path.
+  private meterCall(apiKey: string, modelId: string, messages: ChatMessage[], options: CompletionOptions | undefined, maxTokens: number | undefined): { meter: CloudflareNeuronCall; inputTokens: number } {
+    const inputTokens = estimateInputTokens(messages, options?.tools);
+    return { meter: startCloudflareCall(apiKey, modelId, { inputTokens, maxOutputTokens: maxTokens }), inputTokens };
   }
 
   private parseKey(apiKey: string): { accountId: string; token: string } {
@@ -63,6 +90,8 @@ export class CloudflareProvider extends BaseProvider {
   ): Promise<ChatCompletionResponse> {
     const { accountId, token } = this.parseKey(apiKey);
     const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
+    const maxTokens = resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget);
+    const { meter, inputTokens } = this.meterCall(apiKey, modelId, messages, options, maxTokens);
 
     const res = await this.fetchWithTimeout(url, {
       method: 'POST',
@@ -74,7 +103,7 @@ export class CloudflareProvider extends BaseProvider {
         model: modelId,
         messages: this.normalizeMessages(messages),
         temperature: options?.temperature,
-        max_tokens: resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget),
+        max_tokens: maxTokens,
         top_p: options?.top_p,
         stop: options?.stop,
         tools: options?.tools,
@@ -84,7 +113,10 @@ export class CloudflareProvider extends BaseProvider {
       }),
       // 'request' bounds: the deadline covers the body read too, so a 200
       // whose body hangs aborts instead of stalling res.json() forever.
-    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal, timeoutBounds: 'request' });
+    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal, timeoutBounds: 'request' })
+      // No answer (timeout, transport): Cloudflare may still bill, so keep the
+      // call's likely cost, and close the reservation.
+      .catch((e: unknown) => { meter.settle(null); throw e; });
     recordQuotaObservationsFromResponse(res, {
       platform: this.platform,
       keyId: quotaContext?.keyId,
@@ -95,16 +127,23 @@ export class CloudflareProvider extends BaseProvider {
     });
 
     if (!res.ok) {
+      // An error answer ran no inference, so it bills no neurons.
+      meter.refund();
       const err = await res.json().catch(() => ({}));
       throw providerHttpError(res, `Cloudflare API error ${res.status}: ${(err as any).error?.message ?? (err as any).errors?.[0]?.message ?? res.statusText}`, err);
     }
 
-    const data = await res.json() as ChatCompletionResponse;
+    const data = await res.json().catch((e: unknown) => { meter.settle(null); throw e; }) as ChatCompletionResponse;
+    meter.settle(data.usage
+      ? { inputTokens: data.usage.prompt_tokens ?? inputTokens, outputTokens: data.usage.completion_tokens ?? 0 }
+      : null);
     // Workers AI hosts DeepSeek-style models that inline their reasoning trace
     // as a leading `<think>…</think>` block in content; move it to
     // reasoning_content (no-op for messages without the tag).
     for (const choice of data.choices ?? []) {
-      if (choice?.message) extractThinkFromMessage(choice.message);
+      if (!choice?.message) continue;
+      textifyScalarContent(choice.message);
+      extractThinkFromMessage(choice.message);
     }
     data._routed_via = { platform: 'cloudflare', model: modelId };
     return data;
@@ -119,6 +158,8 @@ export class CloudflareProvider extends BaseProvider {
   ): AsyncGenerator<ChatCompletionChunk> {
     const { accountId, token } = this.parseKey(apiKey);
     const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`;
+    const maxTokens = resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget);
+    const { meter, inputTokens } = this.meterCall(apiKey, modelId, messages, options, maxTokens);
 
     const res = await this.fetchWithTimeout(url, {
       method: 'POST',
@@ -130,7 +171,7 @@ export class CloudflareProvider extends BaseProvider {
         model: modelId,
         messages: this.normalizeMessages(messages),
         temperature: options?.temperature,
-        max_tokens: resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget),
+        max_tokens: maxTokens,
         top_p: options?.top_p,
         stop: options?.stop,
         tools: options?.tools,
@@ -141,7 +182,8 @@ export class CloudflareProvider extends BaseProvider {
       }),
       // Default 'headers' bounds: the deadline dies at response headers, and
       // the client signal + stall watchdog own the stream from there.
-    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal });
+    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal })
+      .catch((e: unknown) => { meter.settle(null); throw e; });
     recordQuotaObservationsFromResponse(res, {
       platform: this.platform,
       keyId: quotaContext?.keyId,
@@ -152,13 +194,43 @@ export class CloudflareProvider extends BaseProvider {
     });
 
     if (!res.ok) {
+      // An error answer ran no inference, so it bills no neurons.
+      meter.refund();
       const err = await res.json().catch(() => ({}));
       throw providerHttpError(res, `Cloudflare API error ${res.status}: ${(err as any).error?.message ?? (err as any).errors?.[0]?.message ?? res.statusText}`, err);
     }
 
     // First-byte grace (#584): reuse the per-model chat timeout (GLM 4.7
     // Flash's 200s included) as the budget for the first stream read.
-    yield* this.readSseStream(res, { firstByteTimeoutMs: this.timeoutFor(modelId, options?.timeoutMs) });
+    // Settle on the stream's own usage chunk when Cloudflare sends one, else on
+    // the streamed text (~4 chars a token). A stream cut short is billed for
+    // whatever ran, so it keeps the larger of its estimate and what arrived.
+    let usage: ChatCompletionChunk['usage'] | undefined;
+    let chars = 0;
+    let finished = false;
+    try {
+      for await (const chunk of this.readSseStream(res, { firstByteTimeoutMs: this.timeoutFor(modelId, options?.timeoutMs) })) {
+        if (chunk.usage) usage = chunk.usage;
+        for (const choice of chunk.choices ?? []) {
+          const d = choice?.delta;
+          if (!d) continue;
+          textifyScalarContent(d);
+          chars += (d.content?.length ?? 0) + (d.reasoning_content?.length ?? 0);
+          for (const call of d.tool_calls ?? []) chars += (call.function?.name?.length ?? 0) + (call.function?.arguments?.length ?? 0);
+        }
+        yield chunk;
+      }
+      finished = true;
+    } finally {
+      const streamed = Math.ceil(chars / 4);
+      if (usage) {
+        meter.settle({ inputTokens: usage.prompt_tokens ?? inputTokens, outputTokens: usage.completion_tokens ?? streamed });
+      } else if (finished) {
+        meter.settle({ inputTokens, outputTokens: streamed });
+      } else {
+        meter.settleAtLeast({ inputTokens, outputTokens: streamed });
+      }
+    }
   }
 
   async validateKey(apiKey: string, quotaContext?: QuotaObservationContext): Promise<KeyValidationResult> {
