@@ -48,6 +48,16 @@ credentials:
 docker pull ghcr.io/ferdoussss/freellmapi:altare
 ```
 
+### Verifying a release
+
+```bash
+# manifest digest, plus the per-platform digests behind it
+docker buildx imagetools inspect ghcr.io/ferdoussss/freellmapi:altare
+
+# the same checks the release ran, against the published image
+scripts/altare-docker-smoke.sh ghcr.io/ferdoussss/freellmapi:altare
+```
+
 `docker build -f Dockerfile.altare -t <tag> .` and
 `scripts/altare-docker-smoke.sh <tag>` reproduce the same checks locally for
 the host architecture.
