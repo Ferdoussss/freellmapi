@@ -280,6 +280,9 @@ main() {
 
   cp "$WORK/$NAME" "$BACKUP_LOCAL_DIR/$NAME"
   cp "$WORK/$NAME.sha256" "$BACKUP_LOCAL_DIR/$NAME.sha256"
+  # The archive carries config/.env, so its ENCRYPTION_KEY is only as safe as
+  # the passphrase. Keep the local copies owner-only (the directory is 700).
+  chmod 600 "$BACKUP_LOCAL_DIR/$NAME" "$BACKUP_LOCAL_DIR/$NAME.sha256"
   log "local copy: $BACKUP_LOCAL_DIR/$NAME"
 
   if [ "$DRY_RUN" = "1" ]; then
@@ -313,6 +316,7 @@ main() {
     if [ "$WEEKLY" = "1" ]; then
       mkdir -p "$BACKUP_LOCAL_DIR/weekly"
       cp "$WORK/$NAME" "$BACKUP_LOCAL_DIR/weekly/$NAME"
+      chmod 600 "$BACKUP_LOCAL_DIR/weekly/$NAME"
       prune_local "$BACKUP_LOCAL_DIR/weekly" "$BACKUP_KEEP_WEEKLY"
     fi
     prune_local "$BACKUP_LOCAL_DIR" "$BACKUP_KEEP_DAILY"

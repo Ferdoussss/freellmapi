@@ -151,3 +151,76 @@ jobs:
 
       - name: Inspect image
         run: docker buildx imagetools inspect "${{ steps.image.outputs.image }}:${{ steps.meta.outputs.version }}"
+
+  smoke:
+    name: Smoke test the published image
+    # A green build only proves the layers were produced. This job pulls the
+    # immutable per-commit tag from GHCR, proves the manifest really carries
+    # both architectures, and boots the amd64 leg until it answers /api/ping —
+    # so "published" means "pullable and runnable", not "the build exited 0".
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    needs: [merge]
+    steps:
+      - name: Normalize GHCR image name
+        id: image
+        run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/freellmapi" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve immutable tag
+        id: ref
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify the manifest carries amd64 and arm64
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}:${{ steps.ref.outputs.tag }}
+        run: |
+          raw="$(docker buildx imagetools inspect --raw "$IMAGE")"
+          grep -q '"architecture": *"amd64"' <<<"$raw" || { echo "amd64 missing from $IMAGE"; exit 1; }
+          grep -q '"architecture": *"arm64"' <<<"$raw" || { echo "arm64 missing from $IMAGE"; exit 1; }
+          echo "multi-arch manifest ok: $IMAGE"
+
+      - name: Boot the image and wait for /api/ping
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}:${{ steps.ref.outputs.tag }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          docker run -d --name smoke \
+            -p 127.0.0.1:3001:3001 \
+            -e ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+            -e FREELLMAPI_HOST_BIND=127.0.0.1 \
+            "$IMAGE"
+
+          code=""
+          for _ in $(seq 1 45); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/api/ping || true)"
+            [ "$code" = "200" ] && break
+            sleep 2
+          done
+          [ "$code" = "200" ] || { echo "/api/ping returned $code"; exit 1; }
+          echo "/api/ping 200"
+
+          # The unified key gate must reject an unauthenticated caller, and the
+          # image must name its own commit so `docker inspect` is provable.
+          auth_code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3001/v1/models)"
+          [ "$auth_code" = "401" ] || { echo "unauthenticated /v1/models returned $auth_code, expected 401"; exit 1; }
+          echo "unauthenticated /v1/models 401"
+
+          docker image inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" \
+            | grep -qx "FREELLMAPI_COMMIT_SHA=$GIT_SHA" \
+            || { echo "image does not carry FREELLMAPI_COMMIT_SHA=$GIT_SHA"; exit 1; }
+          echo "image provenance ok"
+
+      - name: Container logs
+        if: always()
+        run: docker logs smoke || true
+
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f smoke || true

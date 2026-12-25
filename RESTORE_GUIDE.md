@@ -93,10 +93,10 @@ If the restored data is not what you wanted:
 
 The pre-restore snapshot is a normal encrypted backup with the same passphrase.
 
-## Recovery on a brand-new Codespace
+## Recovery on a brand-new host
 
-1. Create the Codespace on `main` and run `docker compose up -d` once so the
-   volume exists (it can be empty).
+1. Clone the repository, create `.env`, and run `docker compose up -d` once so
+   the volume exists (it can be empty).
 2. Put the **same `ENCRYPTION_KEY`** into `.env` (`chmod 600 .env`).
 3. Recreate `~/.config/freellmapi/backup.env` (or re-run
    `./scripts/dropbox-authorize.sh` with the same app and passphrase).

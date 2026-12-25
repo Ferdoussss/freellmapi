@@ -59,10 +59,10 @@ Path setting:
 
 ## 2. Authorize once
 
-In the Codespace terminal:
+On the host that runs the container:
 
 ```bash
-cd /workspaces/freellmapi
+cd /path/to/freellmapi
 ./scripts/dropbox-authorize.sh
 ```
 
@@ -118,48 +118,37 @@ Useful flags:
 
 ## 4. Automatic backups (and when they can run)
 
-GitHub Codespaces is not a server. **Cron only runs while the Codespace is
-running.** When it is stopped, nothing executes — not cron, not Docker, not the
-app. There is no free way to run code inside a stopped Codespace; any claim
-otherwise would be false.
+Backups can only run while the host that runs the container is on. On an
+always-on machine (the setup in [FREE_DEPLOYMENT.md](FREE_DEPLOYMENT.md)) that
+means every night. On a machine you switch off, a backup only happens when it is
+awake — take one before you shut it down.
 
-What works:
-
-- A daily cron job that runs whenever the Codespace happens to be running at
-  that time.
-- A backup before you stop working (recommended habit).
-- The in-app **Backups** page for an on-demand dump.
-
-Set it up once:
+Set it up once on the host:
 
 ```bash
-sudo service cron start
 crontab -e
 ```
 
-Add (adjust the hour if you like):
+Add (adjust the hour, and the path to your clone):
 
 ```
 PATH=/usr/local/bin:/usr/bin:/bin
-17 3 * * 1-6  cd /workspaces/freellmapi && ./scripts/freeapi-backup.sh        >> ~/freellmapi-backups/cron.log 2>&1
-17 3 * * 0    cd /workspaces/freellmapi && ./scripts/freeapi-backup.sh --weekly >> ~/freellmapi-backups/cron.log 2>&1
+17 3 * * 1-6  cd /srv/freellmapi && ./scripts/freeapi-backup.sh         >> ~/freellmapi-backups/cron.log 2>&1
+17 3 * * 0    cd /srv/freellmapi && ./scripts/freeapi-backup.sh --weekly >> ~/freellmapi-backups/cron.log 2>&1
 ```
 
 The second line replaces the daily run on Sundays, so you get one backup per day
 and one weekly copy per week, not two.
 
-If `pgrep cron` prints nothing after `sudo service cron start`, the image has no
-cron daemon. Use the same commands manually, or keep a small loop running while
-you work:
-
-```bash
-nohup bash -c 'while true; do sleep 3600; /workspaces/freellmapi/scripts/freeapi-backup.sh; done' \
-  >> ~/freellmapi-backups/loop.log 2>&1 &
-```
+If the host has no cron daemon (`pgrep cron` prints nothing), use a systemd timer
+or the same commands manually. The in-app **Backups** page also takes an on-demand
+dump, and `FREEAPI_DB_BACKUP_PATH` / `FREEAPI_DB_BACKUP_INTERVAL_MS` make the
+server write its own encrypted copy on an interval without cron.
 
 Rotation: 7 daily and 4 weekly archives are kept; older ones are deleted in both
 Dropbox and the local folder. Failures exit non-zero, print a reason, and appear
-in `~/freellmapi-backups/cron.log`.
+in `~/freellmapi-backups/cron.log`. Local archives are mode 600 because they
+carry `config/.env`.
 
 ## 5. Verify a backup without restoring it
 
