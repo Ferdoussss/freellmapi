@@ -2,12 +2,14 @@
  * End-to-end checks for the `altare` image variant's runtime contract, run
  * against the real server process and the real Altare entrypoint.
  *
- * The container-specific parts (uid 1000, image filesystem) are covered by
- * scripts/altare-docker-smoke.sh; here the process is started exactly the way
- * the image starts it — `sh docker-entrypoint.altare.sh node server/...` — as
- * the current unprivileged user, with its database inside a directory standing
- * in for the mounted /data volume. That is the same code path a restricted
- * runtime takes, minus Docker.
+ * Both restricted-runtime variants are covered: `docker-entrypoint.altare.sh`
+ * (uid 1000) and the experimental `docker-entrypoint.altare-root.sh` (uid 0).
+ * The container-specific parts (image user, volume ownership, capabilities) are
+ * covered by scripts/altare-docker-smoke.sh and
+ * scripts/altare-root-docker-smoke.sh; here the process is started exactly the
+ * way the image starts it — `sh <entrypoint> node server/...` — as the current
+ * user, with its database inside a directory standing in for the mounted /data
+ * volume. That is the same code path a restricted runtime takes, minus Docker.
  *
  * Covered: startup without setpriv, startup as an unprivileged user, a writable
  * data directory, SQLite creation and WAL, restart persistence, ENCRYPTION_KEY
@@ -31,7 +33,21 @@ const Database = require('better-sqlite3') as new (file: string, opts?: { readon
 };
 
 const root = path.resolve(import.meta.dirname, '../../../..');
-const entrypoint = path.join(root, 'docker-entrypoint.altare.sh');
+
+/** Same server contract, different startup contract. */
+const VARIANTS = [
+  {
+    name: 'altare (uid 1000)',
+    entrypoint: path.join(root, 'docker-entrypoint.altare.sh'),
+    logPrefix: 'altare-entrypoint:',
+  },
+  {
+    name: 'altare-root (experimental, uid 0)',
+    entrypoint: path.join(root, 'docker-entrypoint.altare-root.sh'),
+    logPrefix: 'altare-root-entrypoint:',
+  },
+];
+
 const ENCRYPTION_KEY = 'f'.repeat(64);
 const ADMIN = { email: 'altare@example.com', password: 'altare-e2e-password' };
 const MODEL = 'altare-test-model';
@@ -127,12 +143,13 @@ function declarativeConfig(): string {
 
 async function startServer(opts: {
   dataDir: string;
+  entrypoint: string;
   env?: Record<string, string>;
 }): Promise<RunningServer> {
   const port = await freePort();
   const child = spawn(
     '/bin/sh',
-    [entrypoint, process.execPath, '--import', 'tsx', 'server/src/index.ts'],
+    [opts.entrypoint, process.execPath, '--import', 'tsx', 'server/src/index.ts'],
     {
       cwd: root,
       env: {
@@ -244,16 +261,16 @@ afterAll(async () => {
   for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-describe('Altare restricted runtime', () => {
-  it('runs unprivileged without setpriv and keeps SQLite, auth, chat, streaming, backups and restarts working in the data directory', async () => {
+describe.each(VARIANTS)('$name runtime', ({ entrypoint, logPrefix }) => {
+  it('starts without setpriv and keeps SQLite, auth, chat, streaming, backups and restarts working in the data directory', async () => {
     expect(process.getuid?.()).not.toBe(0);
     const dataDir = tempDir('altare-e2e-');
     const dbPath = path.join(dataDir, 'freeapi.db');
 
-    const server = await startServer({ dataDir });
+    const server = await startServer({ dataDir, entrypoint });
     try {
       // Startup: the entrypoint ran as this user, without a setuid helper.
-      expect(server.stderr()).toMatch(new RegExp(`altare-entrypoint: uid=${process.getuid!()}`));
+      expect(server.stderr()).toContain(`${logPrefix} uid=${process.getuid!()}`);
       expect(server.stderr()).not.toMatch(/setpriv|setresgid/);
 
       // SQLite was created inside the stand-in for /data and is in WAL mode.
@@ -330,7 +347,7 @@ describe('Altare restricted runtime', () => {
       await stopServer(server);
 
       // Restart: same installation, same key, same data.
-      const restarted = await startServer({ dataDir });
+      const restarted = await startServer({ dataDir, entrypoint });
       try {
         expect(readSetting(dbPath, 'unified_api_key')).toBe(apiKey);
         expect(countRequests(dbPath)).toBe(requestsAtBackup);
@@ -353,11 +370,12 @@ describe('Altare restricted runtime', () => {
 
     // Production boot first: the schema must exist before a dev boot, which
     // verifies migrations instead of running them.
-    const seed = await startServer({ dataDir });
+    const seed = await startServer({ dataDir, entrypoint });
     await stopServer(seed);
 
     const firstDev = await startServer({
       dataDir,
+      entrypoint,
       env: { NODE_ENV: 'development', ENCRYPTION_KEY: '' },
     });
     await stopServer(firstDev);
@@ -367,6 +385,7 @@ describe('Altare restricted runtime', () => {
 
     const secondDev = await startServer({
       dataDir,
+      entrypoint,
       env: { NODE_ENV: 'development', ENCRYPTION_KEY: '' },
     });
     await stopServer(secondDev);
@@ -379,7 +398,7 @@ describe('Altare restricted runtime', () => {
     db.close();
     expect(row?.value).toBeUndefined();
 
-    const production = await startServer({ dataDir });
+    const production = await startServer({ dataDir, entrypoint });
     try {
       const apiKey = readSetting(dbPath, 'unified_api_key');
       const completion = await chat(production, apiKey);

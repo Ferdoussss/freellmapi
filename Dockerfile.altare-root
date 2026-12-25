@@ -1,0 +1,147 @@
+# syntax=docker/dockerfile:1.7
+#
+# EXPERIMENTAL root variant of the FreeLLMAPI image for restricted runtimes.
+#
+# Why it exists: the `altare` image runs as uid 1000 and therefore needs the
+# platform to hand it a /data volume owned by uid 1000. When the platform cannot
+# set volume ownership, /data arrives owned by root and that image stops with an
+# actionable permission error. This variant runs the server as uid 0 from the
+# first instruction, so a root-owned /data is writable with:
+#
+#   * no setpriv/su/gosu/sudo and no user or group switching at any point
+#   * no runtime chown (the chown applet is not in the image either)
+#   * no capability beyond what the platform already grants
+#   * SQLite (WAL), backups, restores and the encryption key persisted in /data
+#
+# Trade-off: the server process is root inside the container. See
+# ALTARE_ROOT_EXPERIMENTAL.md. Prefer Dockerfile.altare whenever the volume can
+# be owned by uid 1000.
+#
+# The application's build stages are intentionally kept identical to Dockerfile;
+# change all three files together when they change.
+
+ARG NODE_IMAGE=node:24.22.2-alpine3.24
+
+FROM ${NODE_IMAGE} AS deps
+WORKDIR /app
+
+# better-sqlite3 is a native module; on slim images without a usable prebuilt
+# binary it compiles from source via node-gyp, which needs Python + a C++
+# toolchain. These live only in the build stages.
+RUN apk add --no-cache python3 make g++
+
+COPY package.json package-lock.json ./
+COPY shared/package.json ./shared/
+COPY server/package.json ./server/
+COPY client/package.json ./client/
+COPY cli/package.json ./cli/
+
+RUN npm ci
+
+FROM deps AS runtime-deps
+# Filtering npm ci by workspace still installs globally production-marked lock
+# entries (including CLI/build packages). Limit the manifest before installing.
+RUN npm pkg delete devDependencies workspaces \
+  && npm pkg set 'workspaces[0]=shared' 'workspaces[1]=server' \
+  && npm ci --omit=dev \
+  && npm ls --omit=dev --all \
+  && mkdir -p /app/server/node_modules
+
+FROM deps AS build
+WORKDIR /app
+
+COPY . .
+
+RUN npm run build
+
+FROM ${NODE_IMAGE} AS runtime
+WORKDIR /app
+
+# Security updates only, and the package managers are build-only. Every applet
+# that can switch user or group, or change ownership, is removed: this image has
+# no setpriv/su/chown path at all, so nothing can reach for one at runtime.
+RUN apk upgrade --no-cache \
+  && rm -f /bin/setpriv /bin/su /bin/chown /usr/bin/setpriv /usr/bin/su /usr/bin/chown \
+  && rm -rf /usr/local/lib/node_modules/npm /opt/yarn-v1.22.22 \
+  && rm -f /usr/local/bin/npm /usr/local/bin/npx \
+    /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
+ENV NODE_ENV=production \
+    PORT=3001 \
+    HOST=0.0.0.0 \
+    FREELLMAPI_INSTALL_METHOD=docker \
+    FREELLMAPI_HOST_BIND=0.0.0.0 \
+    FREEAPI_DB_PATH=/data/freeapi.db
+
+COPY --from=runtime-deps /app/package.json /app/package-lock.json ./
+COPY --from=runtime-deps /app/node_modules ./node_modules
+# npm nests some production packages under the workspace instead of hoisting
+# them (undici lives at server/node_modules/undici). Skipping this copy shipped
+# images where the HTTP(S) proxy dispatcher failed to load and every request
+# silently went direct — issue #550.
+COPY --from=runtime-deps /app/server/node_modules ./server/node_modules
+COPY --from=build /app/shared ./shared
+COPY --from=build /app/server/package.json ./server/package.json
+# The dashboard shows which RELEASE this is, and the release version lives in
+# desktop/package.json (server/package.json tracks the workspace, not the app).
+COPY --from=build /app/desktop/package.json ./desktop/package.json
+COPY --from=build /app/server/dist ./server/dist
+COPY --from=build /app/client/dist ./client/dist
+
+# /data is a mount point owned by root. A root-owned volume is exactly what this
+# variant needs, and it is created here only so the image is usable without a
+# mount. No chown happens at build or run time.
+RUN mkdir -p /data && chmod 0755 /data
+
+COPY --chmod=755 docker-entrypoint.altare-root.sh /usr/local/bin/docker-entrypoint.altare-root.sh
+
+# Build-time proof of the security and runtime contract: the user-switching and
+# ownership tools are gone, the process is uid 0 (as designed), the native
+# modules load, and SQLite can create a WAL database in /data.
+USER root
+RUN --network=none sh -c '\
+  for tool in setpriv su gosu sudo chown; do \
+    if command -v "$tool" >/dev/null 2>&1; then echo "unexpected $tool in the runtime image" >&2; exit 1; fi; \
+  done' \
+  && node --input-type=module -e "\
+    import { createRequire } from 'node:module'; \
+    import { unlinkSync } from 'node:fs'; \
+    const require = createRequire('/app/server/package.json'); \
+    const Database = require('better-sqlite3'); \
+    if (process.getuid() !== 0) throw new Error('runtime user is not uid 0'); \
+    const probe = '/data/.build-check.db'; \
+    const db = new Database(probe); \
+    db.pragma('journal_mode = WAL'); \
+    if (db.prepare('select 1 as ok').get().ok !== 1) throw new Error('sqlite check failed'); \
+    db.close(); \
+    for (const suffix of ['', '-wal', '-shm']) { try { unlinkSync(probe + suffix); } catch {} } \
+    const sharp = require('sharp'); \
+    await sharp({ create: { width: 1, height: 1, channels: 3, background: '#000' } }).png().toBuffer(); \
+    require('undici'); \
+  "
+
+# Deliberately last of the runtime layers: the SHA changes on every commit, and
+# an ARG/ENV above the COPYs invalidates the cache for all of them on each build.
+ARG FREELLMAPI_COMMIT_SHA
+ENV FREELLMAPI_COMMIT_SHA=${FREELLMAPI_COMMIT_SHA}
+
+LABEL org.opencontainers.image.title="FreeLLMAPI (Altare restricted runtime, experimental root)" \
+      org.opencontainers.image.description="EXPERIMENTAL: FreeLLMAPI running as uid 0 so a root-owned /data volume works without any ownership configuration. No privilege switching, no chown, no capability requests. Data persists in /data."
+
+# Root by design. The entrypoint validates /data, requires a persistent
+# ENCRYPTION_KEY in production and prints the effective capabilities so a
+# failure explains itself instead of surfacing as a bare EACCES.
+USER root
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.altare-root.sh"]
+
+EXPOSE 3001
+
+# Persistence is the platform's job: mount the Altare volume at /data. A VOLUME
+# declaration here would create an anonymous volume whenever /data is not
+# mounted, which hides the configuration error instead of surfacing it.
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/ping').then((res) => { if (!res.ok) process.exit(1); }).catch(() => process.exit(1));"
+
+CMD ["node", "server/dist/index.js"]
