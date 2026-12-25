@@ -15,7 +15,7 @@ encryption. What changes is how the container starts.
 | Port | `3001` |
 | Persistent data path | `/data` |
 | Runtime user | `node` (uid `1000`, gid `1000`) |
-| Published manifest digest | see the Release section below |
+| Manifest digest | printed in the "Docker (Altare)" run summary; pin the deployment to it |
 
 An immutable per-commit tag is published alongside it:
 `ghcr.io/ferdoussss/freellmapi:altare-sha-<12-char-commit>`.
@@ -35,13 +35,11 @@ image.
 It runs on pushes to `fix/altare-restricted-runtime`, on pull requests to `main`
 (build only, no push), and manually once the file is on the default branch.
 
-GitHub Actions is currently disabled for this repository, so the workflow has
-not run and no `:altare` tag exists yet. The API answers
-`422 Actions has been disabled for this repository`. To publish:
-
-1. Repository Settings → Actions → General → allow actions, and save.
-2. Push a commit to `fix/altare-restricted-runtime`, or run the
-   "Docker (Altare)" workflow manually after this file reaches `main`.
+A push to `fix/altare-restricted-runtime` that touches one of the image inputs
+triggers a release; once this file is on the default branch the workflow can
+also be run manually. Every run prints the manifest digest in its job summary
+and pins the build with an immutable `altare-sha-<12-char-sha>` tag, so pin a
+deployment to that tag or digest rather than to the moving `:altare` tag.
 
 `docker build -f Dockerfile.altare -t <tag> .` and
 `scripts/altare-docker-smoke.sh <tag>` reproduce the same checks locally for
