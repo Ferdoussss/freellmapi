@@ -228,6 +228,18 @@ function countRequests(dbPath: string): number {
   }
 }
 
+/** The request row is written after the response is flushed, so a single read
+ *  right after `await chat()` can miss it on a loaded runner. Poll briefly. */
+async function waitForRequestCount(dbPath: string, expected: number, timeoutMs = 10_000): Promise<number> {
+  const deadline = Date.now() + timeoutMs;
+  let count = countRequests(dbPath);
+  while (count !== expected && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    count = countRequests(dbPath);
+  }
+  return count;
+}
+
 async function chat(server: RunningServer, key: string, body: Record<string, unknown> = {}) {
   const res = await fetch(url(server, '/v1/chat/completions'), {
     method: 'POST',
@@ -331,7 +343,9 @@ describe.each(VARIANTS)('$name runtime', ({ entrypoint, logPrefix }) => {
       expect(requestsAtBackup).toBeGreaterThan(0);
       expect((await chat(server, apiKey)).res.status).toBe(200);
       expect((await chat(server, apiKey)).res.status).toBe(200);
-      expect(countRequests(dbPath)).toBe(requestsAtBackup + 2);
+      // Wait for both rows before restoring, otherwise a late insert can land in
+      // the restored database and change the count the restore is checked against.
+      expect(await waitForRequestCount(dbPath, requestsAtBackup + 2)).toBe(requestsAtBackup + 2);
 
       // Restore rolls the data back to the dump, still inside /data.
       const restored = await fetch(url(server, `/api/backups/${createdBody.backup.id}/restore`), {
