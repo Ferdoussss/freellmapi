@@ -23,6 +23,30 @@ An immutable per-commit tag is published alongside it:
 Pin either the `altare` tag or, for a fully reproducible deployment, the
 manifest digest.
 
+## Publishing the image
+
+`.github/workflows/docker-altare.yml` builds this variant for `linux/amd64` and
+`linux/arm64` on native GitHub runners, merges the two digests into one manifest
+list, and then runs `scripts/altare-docker-smoke.sh` against the tag it just
+published. It writes only `:altare` and `:altare-sha-<12-char-sha>`; it never
+touches `:main`, `:latest`, `:sha-*` or a release tag, and it never deletes an
+image.
+
+It runs on pushes to `fix/altare-restricted-runtime`, on pull requests to `main`
+(build only, no push), and manually once the file is on the default branch.
+
+GitHub Actions is currently disabled for this repository, so the workflow has
+not run and no `:altare` tag exists yet. The API answers
+`422 Actions has been disabled for this repository`. To publish:
+
+1. Repository Settings → Actions → General → allow actions, and save.
+2. Push a commit to `fix/altare-restricted-runtime`, or run the
+   "Docker (Altare)" workflow manually after this file reaches `main`.
+
+`docker build -f Dockerfile.altare -t <tag> .` and
+`scripts/altare-docker-smoke.sh <tag>` reproduce the same checks locally for
+the host architecture.
+
 ## Required Altare settings
 
 | Setting | Value |

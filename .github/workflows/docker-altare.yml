@@ -33,6 +33,7 @@ on:
       - 'shared/**'
       - 'client/**'
       - 'scripts/altare-docker-smoke.sh'
+      - 'ALTARE_DEPLOYMENT.md'
       - '.github/workflows/docker-altare.yml'
   pull_request:
     branches: [main]
@@ -45,6 +46,7 @@ on:
       - 'shared/**'
       - 'client/**'
       - 'scripts/altare-docker-smoke.sh'
+      - 'ALTARE_DEPLOYMENT.md'
       - '.github/workflows/docker-altare.yml'
 
 permissions:

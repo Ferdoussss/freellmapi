@@ -95,6 +95,8 @@ container="$($DOCKER run -d --name "freellmapi-altare-smoke-$$" \
   -p "127.0.0.1:${PORT}:3001" \
   -v "${volume}:/data" \
   -e "ENCRYPTION_KEY=${key}" \
+  -e "PORT=3001" \
+  -e "HOST_BIND=0.0.0.0" \
   "$IMAGE")"
 CONTAINERS="$CONTAINERS $container"
 
@@ -149,6 +151,27 @@ set -e
 [ "$status" -ne 124 ] || fail "startup hung on a root-owned /data instead of failing fast"
 printf '%s' "$output" | grep -q 'not writable by uid=1000' \
   || fail "root-owned /data failure lacks the actionable permission message: ${output}"
+
+log "checking startup with all capabilities dropped (Altare's restriction)"
+# Altare denies the setresgid that the production image's setpriv needs. Running
+# with no capabilities and no-new-privileges is the closest local equivalent;
+# the variant must come up without any of them.
+cap_volume="$(new_volume nocaps)"
+cap_port="$(node -e 'const server = require("net").createServer(); server.listen(0, "127.0.0.1", () => { console.log(server.address().port); server.close(); });')"
+cap_container="$($DOCKER run -d --name "freellmapi-altare-smoke-nocaps-$$" \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  -p "127.0.0.1:${cap_port}:3001" \
+  -v "${cap_volume}:/data" \
+  -e "ENCRYPTION_KEY=${key}" \
+  -e "PORT=3001" \
+  -e "HOST_BIND=0.0.0.0" \
+  "$IMAGE")"
+CONTAINERS="$CONTAINERS $cap_container"
+wait_for_ping "$cap_port" "$cap_container"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${cap_port}/api/ping")" = "200" ] \
+  || fail "GET /api/ping failed with all capabilities dropped"
+$DOCKER exec "$cap_container" id -u | grep -qx 1000 || fail "capability-dropped container is not running as uid 1000"
 
 log "checking that an explicit root override is refused"
 set +e
