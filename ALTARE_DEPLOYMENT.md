@@ -77,7 +77,7 @@ Optional variables behave exactly as in the standard image:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `FREEAPI_DB_PATH` | `/data/freeapi.db` | SQLite file. Any path inside `/data`. Do not move it outside the volume. |
-| `FREEAPI_DB_BACKUP_PATH` | unset | A file the backup pump writes on an interval. Must stay inside `/data`. |
+| `FREEAPI_DB_BACKUP_PATH` | unset | A file the backup pump writes on an interval. Use an absolute path under `/data`, for example `/data/backups/freeapi.db`; a relative path resolves against the working directory (`/app`) and would be lost on restart. |
 | `FREEAPI_DB_BACKUP_TARGET` / `FREEAPI_DB_BACKUP_URL` | unset | Off-site destination (HTTP PUT) for the encrypted backup pump. |
 | `FREEAPI_DB_BACKUP_KEY` | `ENCRYPTION_KEY` | Key for the backup pump payloads. |
 | `FREEAPI_DB_BACKUP_INTERVAL_MS` | `300000` | Backup pump interval. |
@@ -181,9 +181,9 @@ Both paths are unchanged, and both stay on the persistent volume:
   inside `/data`, or uploads encrypted payloads to an HTTP or Hugging Face
   target. On boot, an empty database is restored from that target.
 
-`FREEAPI_DB_BACKUP_PATH` is resolved relative to the database directory
-(`/data`) and may not escape it. Keep it as a relative path such as
-`backups/freeapi.db` or under `/data/backups/`.
+`FREEAPI_DB_BACKUP_PATH` is used as given and relative paths resolve against
+the container working directory (`/app`), so set it to an absolute path under
+`/data`, for example `/data/backups/freeapi.db`.
 
 SQLite runs in WAL mode with `synchronous=NORMAL`, a 5-second busy timeout, and
 foreign keys on. The sidecars live next to the database inside `/data`, so a
