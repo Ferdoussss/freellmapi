@@ -101,6 +101,37 @@ Model counts change with the catalog feed; 368 was the value on this image.
 | State after restore | 11 → 10 keys, `post-backup-marker` gone, pre-existing `backup-marker` back, admin session still valid, `/api/ping` 200 |
 | Dropbox upload | not exercised: no Dropbox credentials were configured. Local mode and the Dropbox API contract are covered by `scripts/freeapi-backup.test.mjs` (6 tests, passing) |
 
+## CI is blocked by GitHub, not by this branch
+
+GitHub reports `Actions has been disabled for this repository`, so no workflow run
+was created for the branch or for the pull request:
+
+```
+$ gh workflow run ci.yml --ref chore/final-completion
+could not create workflow dispatch event: HTTP 422:
+Actions has been disabled for this repository.
+```
+
+The newest workflow runs on `main` are from 2026-12-19. Re-enabling Actions is a
+repository setting (Settings → Actions → General → Allow all actions and reusable
+workflows). The GitHub App used for this work has no admin rights on the repository,
+so the switch could not be flipped from here. It is not a billing change: Actions
+minutes are free for public repositories and this repository is public.
+
+Everything CI would have run was executed locally on Node 24 instead:
+
+| CI job | Local equivalent | Result |
+|---|---|---|
+| Test & build (Node 20/22/24) | `npm test`, `npm run lint`, `npm run build` | exit 0 |
+| Docker build | `docker build` from this branch | exit 0 |
+| Manifest check | `docker buildx imagetools inspect` | amd64 + arm64 present |
+| Workflow syntax | `actionlint .github/workflows/ci.yml .github/workflows/docker.yml` | exit 0 |
+
+The published `:main` image is built from `cfe37dec`. This branch changes docs,
+tests, compose and the backup/restore scripts, no server or client source, so the
+image and the branch ship the same product. Once Actions is re-enabled the new
+`smoke` job re-verifies the image on the merge commit.
+
 ## What is not done, and why
 
 1. **No public deployment.** No free host satisfies persistent Docker + persistent
