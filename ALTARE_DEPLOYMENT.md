@@ -41,6 +41,13 @@ also be run manually. Every run prints the manifest digest in its job summary
 and pins the build with an immutable `altare-sha-<12-char-sha>` tag, so pin a
 deployment to that tag or digest rather than to the moving `:altare` tag.
 
+The GHCR package is public, so the runtime pulls the image without registry
+credentials:
+
+```bash
+docker pull ghcr.io/ferdoussss/freellmapi:altare
+```
+
 `docker build -f Dockerfile.altare -t <tag> .` and
 `scripts/altare-docker-smoke.sh <tag>` reproduce the same checks locally for
 the host architecture.
