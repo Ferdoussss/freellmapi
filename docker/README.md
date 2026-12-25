@@ -134,10 +134,17 @@ secrets, so protect it like `ENCRYPTION_KEY`.
 
 ## Published Image
 
-Images are published to GitHub Container Registry:
+This fork publishes its own images to GitHub Container Registry, publicly
+pullable without a login:
 
 ```bash
-docker pull ghcr.io/tashfeenahmed/freellmapi:latest
+docker pull ghcr.io/ferdoussss/freellmapi:main     # newest main build
+docker pull ghcr.io/ferdoussss/freellmapi:sha-<commit>   # immutable per commit
 ```
 
-The Docker workflow builds pull requests without pushing. After this repository receives the workflow on `main`, pushes to `main` and version tags publish images to GHCR automatically.
+Upstream publishes `ghcr.io/tashfeenahmed/freellmapi` (which is what
+`docs/` and the upstream README refer to). The Docker workflow builds pull
+requests without pushing. Pushes to `main` and `v*` tags publish both
+architectures as one multi-arch manifest, and the `smoke` job then pulls the
+per-commit tag, boots it, and requires `/api/ping` to answer before the run is
+green. See [../FORK.md](../FORK.md).
