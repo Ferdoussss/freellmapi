@@ -36,6 +36,14 @@ Your router updates its own model catalog from a signed feed: new free models, q
 
 ---
 
+> **This fork** ([Ferdoussss/freellmapi](https://github.com/Ferdoussss/freellmapi)) builds and
+> publishes `ghcr.io/ferdoussss/freellmapi:main` (multi-arch), and adds a verified
+> deployment path that needs no card and no Codespaces.
+> Start with [FINAL_STATUS.md](FINAL_STATUS.md) (what was tested, what is honestly not done),
+> then [FREE_DEPLOYMENT.md](FREE_DEPLOYMENT.md), [IPHONE_SETUP.md](IPHONE_SETUP.md),
+> [API_INTEGRATION.md](API_INTEGRATION.md), [DEPLOYMENT.md](DEPLOYMENT.md) and
+> [SECURITY_CHECKLIST.md](SECURITY_CHECKLIST.md).
+
 ## Contents
 
 - [Why this exists](#why-this-exists)

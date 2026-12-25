@@ -1,10 +1,13 @@
 # Deployment guide
 
-This is the fork's production guide. For a free, phone-only setup see
-[FREE_DEPLOYMENT.md](FREE_DEPLOYMENT.md); for backups and recovery see
+This is the fork's production guide. For a free setup with no card and no
+Codespaces see [FREE_DEPLOYMENT.md](FREE_DEPLOYMENT.md); for the phone see
+[IPHONE_SETUP.md](IPHONE_SETUP.md); for client apps see
+[API_INTEGRATION.md](API_INTEGRATION.md); for what was actually verified see
+[FINAL_STATUS.md](FINAL_STATUS.md). Backups and recovery:
 [DROPBOX_BACKUP_GUIDE.md](DROPBOX_BACKUP_GUIDE.md) and
-[RESTORE_GUIDE.md](RESTORE_GUIDE.md). It assumes Docker Compose, one machine you
-control, and a single user. Upstream's reference material lives in
+[RESTORE_GUIDE.md](RESTORE_GUIDE.md). This guide assumes Docker Compose, one
+machine you control, and a single user. Upstream's reference material lives in
 [docs/en/install/01-install.md](docs/en/install/01-install.md) and
 [docs/en/env/01-variables.md](docs/en/env/01-variables.md); this file only covers
 what you need to run it reliably and reach it safely.
@@ -41,8 +44,10 @@ EOF
 chmod 600 .env
 ```
 
-`FREELMAPI_IMAGE` is optional. Without it the compose file uses upstream's
-`:latest`; the fork publishes `:main` and `:sha-<commit>`, never `:latest`.
+`FREELMAPI_IMAGE` is optional — the compose file already defaults to
+`ghcr.io/ferdoussss/freellmapi:main`. The fork publishes `:main` and an immutable
+`:sha-<commit>` (never `:latest`), so pin the `sha-` tag for reproducible
+upgrades. Build from source instead with `docker compose up -d --build`.
 
 Never commit `.env`. It is already in `.gitignore`, along with `*.db`,
 `server/data/`, and `.encryption-key`.
@@ -138,21 +143,50 @@ app sees real client IPs.
 For a LAN-only name (`llm.home.arpa`), Caddy uses its internal CA instead; import
 its root certificate on the devices that need it, or use option (b).
 
-### b) Tailscale (no domain, no open ports)
+No domain at all but a static public IP? `sslip.io` and `nip.io` publish wildcard
+DNS for free: `192-0-2-10.sslip.io` resolves to `192.0.2.10`, so
+`FREELMAPI_DOMAIN=192-0-2-10.sslip.io` gets a real Let's Encrypt certificate from
+Caddy without buying a name. Inbound 80/443 must still be open.
 
-Install Tailscale on the host and on the iPhone, same tailnet. Then publish the
-app on the tailnet address only:
+### b) Tailscale (no domain, no open ports, free)
+
+Verified against Tailscale's docs on 2026-12-25: the Personal plan is $0 forever
+(up to 3 users, unlimited devices) and Funnel is "available for all plans"
+(beta). No card.
+
+Private URL — only devices in your tailnet:
 
 ```bash
-# in .env
-HOST_BIND=100.x.y.z        # the host's Tailscale IP
+# .env keeps HOST_BIND=127.0.0.1
+tailscale serve --bg 3001
+# https://<host>.<tailnet>.ts.net  (real certificate, not public)
 ```
 
-`http://100.x.y.z:3001` works from any device in the tailnet, encrypted by
-WireGuard. For a real HTTPS URL with a `*.ts.net` certificate, enable HTTPS
-certificates in the Tailscale admin console and put `tailscale serve` in front of
-`127.0.0.1:3001`. Confirm current Funnel/serve availability on your plan before
-relying on it for public access.
+Public URL — anyone with the link reaches the port:
+
+```bash
+tailscale funnel --bg 3001
+```
+
+Either way, add the served hostname to `ALLOWED_HOSTS` and set `TRUST_PROXY=1`
+(one proxy hop) so the app logs real client IPs and still demands the setup code
+from remote callers:
+
+```bash
+cat >> .env <<'EOF'
+ALLOWED_HOSTS=llm-box.tailnet-abcde.ts.net
+TRUST_PROXY=1
+EOF
+docker compose up -d
+```
+
+Enable HTTPS certificates in the Tailscale admin console (**DNS**) first, and
+`sudo systemctl enable --now tailscaled` so the proxy survives reboots. Step by
+step, with the phone: [FREE_DEPLOYMENT.md](FREE_DEPLOYMENT.md#4-permanent-https-url-with-tailscale-free-no-card).
+
+A simpler LAN-only variant: bind the app to the host's Tailscale IP
+(`HOST_BIND=100.x.y.z`) and use `http://100.x.y.z:3001` from the tailnet. That
+path is not HTTPS in the browser.
 
 ### c) Cloudflare Tunnel (domain on Cloudflare)
 
@@ -245,44 +279,52 @@ Do not simply replace the key; the data must be re-encrypted.
 
 ## 8. From an iPhone, step by step
 
+The short version, with the phone-specific details in
+[IPHONE_SETUP.md](IPHONE_SETUP.md):
+
 1. Run the server on an always-on machine at home (Raspberry Pi, mini PC, NAS).
 2. Install Tailscale on that machine and on the iPhone, sign both into the same
    free personal tailnet.
-3. Set `HOST_BIND` to the host's Tailscale IP (`100.x.y.z`) in `.env`, then
-   `docker compose up -d`.
-4. In Safari open `http://100.x.y.z:3001`. The first sign-up asks for the setup
-   code from `docker compose logs freellmapi | grep "First-run setup code"`.
+3. Enable HTTPS certificates for the tailnet, keep `HOST_BIND=127.0.0.1`, and
+   run `tailscale serve --bg 3001` (or `tailscale funnel --bg 3001` for a public
+   URL).
+4. In Safari open `https://<host>.<tailnet>.ts.net`. The first sign-up asks for
+   the setup code from `docker compose logs freellmapi | grep "First-run setup code"`.
 5. Create the account, then **Share → Add to Home Screen** for an app-like icon.
 6. On **Keys**, add provider keys, or use the keyless providers as-is.
 7. On **Keys → Unified API key**, tap **Copy**.
-8. Paste that key and the base URL (`http://100.x.y.z:3001/v1`) into any iOS app
-   that accepts a custom OpenAI-compatible endpoint, or test in the built-in
-   **Playground** first.
-
-For HTTPS on the phone without a domain, enable HTTPS certificates for the
-tailnet and use `tailscale serve` in front of the app. If you prefer a public
-URL, use the Caddy or Cloudflare option instead and keep the setup-code gate on.
+8. Paste that key and the base URL (`https://<host>.<tailnet>.ts.net/v1`) into
+   any iOS app that accepts a custom OpenAI-compatible endpoint, or test in the
+   built-in **Playground** first.
 
 ## 9. Free hosting: what actually works
 
-Checked December 2026. Limits change; verify before committing.
+Checked against each provider's own documentation on 2026-12-25. A service only
+qualifies if it offers an always-on container **and** a persistent disk **and**
+HTTPS with **no card and no expiring credit**.
 
-| Service | Long-running container | Persistent disk | Free? | Verdict |
+| Service | Long-running container | Persistent disk | Free without a card? | Verdict |
 |---|---|---|---|---|
 | Your own hardware | yes | yes | yes | **Recommended.** No card, no limits, full control |
-| Oracle Cloud Always Free | yes | 200 GB block volume | yes within limits | **Viable.** ARM A1 allowance is 1,500 OCPU-hours + 9,000 GB-hours per month (2 OCPU + 12 GB running continuously). Card required for identity verification; Always Free resources are not charged. Idle instances (under 20% CPU, network, and memory over 7 days) may be reclaimed, so a quiet router can be stopped |
-| Google Cloud free tier | yes | 30 GB disk | yes within limits, **billing account required** | Possible, but 1 GB/month egress and a card on file make it a poor fit for streaming LLM traffic |
-| Fly.io Free plan | yes | yes (volumes) | $1 credit, then $5/month allowance **after adding a card** | Works technically; usage beyond $5 bills. Not risk-free |
-| Render free web service | sleeps after inactivity | **no persistent disk** | yes | Not suitable: SQLite is wiped on redeploy |
-| Koyeb free instance | 0.25 vCPU / 1 GB | **volumes disabled on free** | yes | Not suitable: no persistent storage |
+| Oracle Cloud Always Free | yes | 200 GB block volume | **no** — "credit/debit card information for account setup and identity verification"; prepaid and virtual cards are rejected | Best free *cloud* shape (ARM A1, 1,500 OCPU-hours + 9,000 GB-hours/month; idle instances may be reclaimed) but fails the no-card rule |
+| Google Cloud free tier | yes | 30 GB disk | **no** — billing account with a card required | Also 1 GB/month egress, poor fit for streaming |
+| Fly.io Free plan | yes | yes (volumes) | **no** — card required; $5/month allowance after that | Usage beyond $5 bills |
+| Northflank free | yes | yes | **no** — "$20/mo of resources", card verified at signup | — |
+| Render free web service | sleeps after inactivity | **no persistent disk** | yes | SQLite is wiped on redeploy — unsuitable |
+| Koyeb free / eNano | yes | **volumes disabled** (`volumes_enabled: false` in their plan data) | yes | Unsuitable |
 | Railway | yes | yes | trial credit, then paid | Not free |
-| Hugging Face Spaces | yes (Docker) | ephemeral; persistent storage is paid | partially | Not suitable |
+| Hugging Face Spaces | yes (Docker) | ephemeral; persistent storage is paid | partially | Unsuitable |
 | Cloudflare Containers | yes | yes | paid | Not free |
-| GitHub Codespaces | dev only | ephemeral | free minutes | Not a server |
+| GitHub Codespaces | dev box only | ephemeral, deleted after 30 idle days by default | free minutes | Not a server, and excluded by requirement |
 
-No option here is both permanently free and risk-free without a card except
-hardware you already own. Nothing was deployed, purchased, or billed as part of
-this work.
+Conclusion: **there is no free cloud host that meets persistent Docker +
+persistent SQLite + HTTPS + no card.** Hardware you already own plus a free
+Tailscale URL (see section 5b) is the only path that is genuinely free and
+permanent. Optionally, `sslip.io` + Caddy gives a no-domain HTTPS URL on a host
+with a static public IP.
+
+Nothing was deployed, purchased, billed, or had a card attached as part of this
+work; [FINAL_STATUS.md](FINAL_STATUS.md) records exactly what was verified.
 
 ## 10. Security checklist
 

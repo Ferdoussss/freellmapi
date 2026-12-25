@@ -190,13 +190,26 @@ promote() {
   log "starting the app"
   docker compose -f "$COMPOSE_FILE" start "$SERVICE" >/dev/null
 
+  # Probe the port compose actually published. $PORT in this shell is not the
+  # project's .env, so a stack that publishes 3102 used to be reported as
+  # "did not become healthy" even though the restore had worked.
+  local probe="$APP_PORT" published
+  published="$(docker compose -f "$COMPOSE_FILE" port "$SERVICE" 3001 2>/dev/null | tail -n1)"
+  [ -n "$published" ] && probe="${published##*:}"
+
   local ok=0
-  for _ in $(seq 1 45); do
-    if curl -fsS --max-time 3 "http://127.0.0.1:$APP_PORT/api/ping" >/dev/null 2>&1; then ok=1; break; fi
+  for _ in $(seq 1 60); do
+    if curl -fsS --max-time 3 "http://127.0.0.1:$probe/api/ping" >/dev/null 2>&1; then ok=1; break; fi
     sleep 2
   done
+  if [ "$ok" != "1" ]; then
+    local health
+    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' \
+      "$(docker compose -f "$COMPOSE_FILE" ps -q "$SERVICE" 2>/dev/null)" 2>/dev/null)"
+    [ "$health" = "healthy" ] && ok=1
+  fi
   if [ "$ok" = "1" ]; then
-    log "restore complete; /api/ping answers"
+    log "restore complete; /api/ping answers on port $probe"
   else
     fail "app did not become healthy. Roll back: ./scripts/freeapi-restore.sh --promote <snapshot> --yes"
   fi

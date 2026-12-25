@@ -28,6 +28,11 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+    # The entrypoint needs root only to repair volume ownership, then drops to
+    # uid 1000 with setpriv. Nothing in this stack needs to gain privileges
+    # through execve, so forbid it outright.
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
       test:
         [
