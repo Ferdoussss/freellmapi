@@ -1,4 +1,8 @@
 # syntax=docker/dockerfile:1.7
+#
+# Restricted runtimes that reject `setpriv` (Altare) use the side-by-side
+# Dockerfile.altare instead: same build stages, unprivileged runtime user, no
+# user/group switching and no ownership repair. See ALTARE_DEPLOYMENT.md.
 
 ARG NODE_IMAGE=node:24.22.2-alpine3.24
 

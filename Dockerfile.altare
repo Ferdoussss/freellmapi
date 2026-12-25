@@ -1,0 +1,140 @@
+# syntax=docker/dockerfile:1.7
+#
+# Altare variant of the FreeLLMAPI image.
+#
+# Altare runs containers with a restricted capability set. The main image's
+# runtime stage starts as root and drops to `node` with
+# `setpriv --reuid=node --regid=node --init-groups`, which fails there with
+# "setpriv: setresgid failed: Operation not permitted". This file builds the
+# same application with a different runtime contract:
+#
+#   * runs as the unprivileged node user (uid 1000) from the first instruction
+#   * no setpriv/su/gosu/sudo, and no user or group switching at any point
+#   * /data exists, is owned by node and is where the database lives
+#   * no runtime chown of a mounted volume (the platform provides ownership)
+#   * persists SQLite (WAL), backups, restores and the encryption key in /data
+#
+# The application's build stages are intentionally kept identical to Dockerfile;
+# change both files together when they change.
+
+ARG NODE_IMAGE=node:24.22.2-alpine3.24
+
+FROM ${NODE_IMAGE} AS deps
+WORKDIR /app
+
+# better-sqlite3 is a native module; on slim images without a usable prebuilt
+# binary (notably the linux/arm64 leg under QEMU) it compiles from source via
+# node-gyp, which needs Python + a C++ toolchain. These live only in the build
+# stages — the runtime image copies the already-compiled node_modules.
+RUN apk add --no-cache python3 make g++
+
+COPY package.json package-lock.json ./
+COPY shared/package.json ./shared/
+COPY server/package.json ./server/
+COPY client/package.json ./client/
+COPY cli/package.json ./cli/
+
+RUN npm ci
+
+FROM deps AS runtime-deps
+# Filtering npm ci by workspace still installs globally production-marked lock
+# entries (including CLI/build packages). Limit the manifest before installing.
+RUN npm pkg delete devDependencies workspaces \
+  && npm pkg set 'workspaces[0]=shared' 'workspaces[1]=server' \
+  && npm ci --omit=dev \
+  && npm ls --omit=dev --all \
+  && mkdir -p /app/server/node_modules
+
+FROM deps AS build
+WORKDIR /app
+
+COPY . .
+
+RUN npm run build
+
+FROM ${NODE_IMAGE} AS runtime
+WORKDIR /app
+
+# Security updates only, and the package managers are build-only. The busybox
+# applets that can switch user or group are removed too: this variant has no
+# setpriv/su path at all, so nothing can reach for one at runtime.
+RUN apk upgrade --no-cache \
+  && rm -f /bin/setpriv /bin/su /usr/bin/setpriv /usr/bin/su \
+  && rm -rf /usr/local/lib/node_modules/npm /opt/yarn-v1.22.22 \
+  && rm -f /usr/local/bin/npm /usr/local/bin/npx \
+    /usr/local/bin/yarn /usr/local/bin/yarnpkg
+
+ENV NODE_ENV=production \
+    PORT=3001 \
+    HOST=0.0.0.0 \
+    FREELLMAPI_INSTALL_METHOD=docker \
+    FREELLMAPI_HOST_BIND=0.0.0.0 \
+    FREEAPI_DB_PATH=/data/freeapi.db
+
+COPY --from=runtime-deps --chown=node:node /app/package.json /app/package-lock.json ./
+COPY --from=runtime-deps --chown=node:node /app/node_modules ./node_modules
+# npm nests some production packages under the workspace instead of hoisting
+# them (undici lives at server/node_modules/undici). Skipping this copy shipped
+# images where the HTTP(S) proxy dispatcher failed to load and every request
+# silently went direct — issue #550.
+COPY --from=runtime-deps --chown=node:node /app/server/node_modules ./server/node_modules
+COPY --from=build --chown=node:node /app/shared ./shared
+COPY --from=build --chown=node:node /app/server/package.json ./server/package.json
+# The dashboard shows which RELEASE this is, and the release version lives in
+# desktop/package.json (server/package.json tracks the workspace, not the app).
+COPY --from=build --chown=node:node /app/desktop/package.json ./desktop/package.json
+COPY --from=build --chown=node:node /app/server/dist ./server/dist
+COPY --from=build --chown=node:node /app/client/dist ./client/dist
+
+# /data is created node-owned at build time, so the app user can write there
+# without any chown, setuid or other privileged step at startup. 0770 keeps it
+# unreadable to anything but the node user and group inside this image.
+RUN mkdir -p /data && chown node:node /data && chmod 0770 /data
+
+COPY --chmod=755 docker-entrypoint.altare.sh /usr/local/bin/docker-entrypoint.altare.sh
+
+# Build-time proof of the runtime contract, executed AS the runtime user: the
+# native modules load, SQLite can create a WAL database in /data, and the
+# process is uid 1000 (not root).
+USER node
+RUN --network=none node --input-type=module -e "\
+  import { createRequire } from 'node:module'; \
+  import { unlinkSync } from 'node:fs'; \
+  const require = createRequire('/app/server/package.json'); \
+  const Database = require('better-sqlite3'); \
+  const probe = '/data/.build-check.db'; \
+  const db = new Database(probe); \
+  db.pragma('journal_mode = WAL'); \
+  if (db.prepare('select 1 as ok').get().ok !== 1) throw new Error('sqlite check failed'); \
+  db.close(); \
+  for (const suffix of ['', '-wal', '-shm']) { try { unlinkSync(probe + suffix); } catch {} } \
+  const sharp = require('sharp'); \
+  await sharp({ create: { width: 1, height: 1, channels: 3, background: '#000' } }).png().toBuffer(); \
+  require('undici'); \
+  if (process.getuid() !== 1000) throw new Error('runtime user is not uid 1000'); \
+"
+
+# Deliberately last of the runtime layers: the SHA changes on every commit, and
+# an ARG/ENV above the COPYs invalidates the cache for all of them on each build.
+ARG FREELLMAPI_COMMIT_SHA
+ENV FREELLMAPI_COMMIT_SHA=${FREELLMAPI_COMMIT_SHA}
+
+LABEL org.opencontainers.image.title="FreeLLMAPI (Altare restricted runtime)" \
+      org.opencontainers.image.description="FreeLLMAPI running as an unprivileged user with no privilege switching and no ownership repair at runtime. Data persists in /data."
+
+# Never root. The entrypoint refuses to run as uid 0 if the platform overrides
+# this, rather than silently continuing with elevated privileges.
+USER node
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.altare.sh"]
+
+EXPOSE 3001
+
+# Persistence is the platform's job: mount the Altare volume at /data. A VOLUME
+# declaration here would create an anonymous volume whenever /data is not
+# mounted, which hides the configuration error instead of surfacing it.
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3001) + '/api/ping').then((res) => { if (!res.ok) process.exit(1); }).catch(() => process.exit(1));"
+
+CMD ["node", "server/dist/index.js"]

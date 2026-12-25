@@ -1,0 +1,204 @@
+name: Docker (Altare)
+
+# Publishes the restricted-runtime variant of the image:
+#
+#   ghcr.io/ferdoussss/freellmapi:altare
+#
+# It is built from Dockerfile.altare, which runs the application as the
+# unprivileged node user from the first instruction (no setpriv, no user/group
+# switching, no runtime chown) so it starts where Altare's capability set
+# rejects `setpriv --reuid=node --regid=node` with
+# "setpriv: setresgid failed: Operation not permitted".
+#
+# This workflow only ever writes the dedicated `altare` and immutable
+# `altare-sha-*` tags. It never touches `main`, `latest`, `sha-*` or a release
+# tag, and it never deletes an existing image.
+#
+# Each platform builds NATIVELY (ubuntu-24.04-arm is free for public repos) —
+# no QEMU. Emulated arm64 builds took ~20 min cold (better-sqlite3 compiles via
+# node-gyp); native legs build in ~3 min with small per-arch caches. Pushes are
+# by digest, then a merge job stitches the multi-arch manifest and the verify
+# job runs the image smoke test on what was actually published.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/altare-restricted-runtime]
+    paths:
+      - 'Dockerfile.altare'
+      - 'docker-entrypoint.altare.sh'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'server/**'
+      - 'shared/**'
+      - 'client/**'
+      - 'scripts/altare-docker-smoke.sh'
+      - '.github/workflows/docker-altare.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Dockerfile.altare'
+      - 'docker-entrypoint.altare.sh'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'server/**'
+      - 'shared/**'
+      - 'client/**'
+      - 'scripts/altare-docker-smoke.sh'
+      - '.github/workflows/docker-altare.yml'
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/ferdoussss/freellmapi
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Platform slug
+        run: |
+          platform="${{ matrix.platform }}"
+          echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (and push by digest)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile.altare
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            FREELLMAPI_COMMIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=altare-${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=altare-${{ env.PLATFORM_PAIR }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: altare-digests-${{ env.PLATFORM_PAIR }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish :altare
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    needs: [build]
+    outputs:
+      digest: ${{ steps.digest.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: altare-digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only the dedicated tag plus an immutable per-commit tag. Nothing here
+      # can move a tag another deployment depends on.
+      - name: Create manifest list and push
+        id: publish
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          set -euo pipefail
+          tags=(-t "${IMAGE}:altare" -t "${IMAGE}:altare-sha-${GITHUB_SHA::12}")
+          docker buildx imagetools create "${tags[@]}" \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Inspect published manifest
+        run: |
+          docker buildx imagetools inspect "${IMAGE}:altare"
+          platforms="$(docker buildx imagetools inspect --format '{{json .Manifest}}' "${IMAGE}:altare" \
+            | jq -r '.manifests[]?.platform | "\(.os)/\(.architecture)"' | sort -u)"
+          echo "$platforms"
+          for expected in linux/amd64 linux/arm64; do
+            grep -qx "$expected" <<< "$platforms" || { echo "::error::missing platform $expected"; exit 1; }
+          done
+
+      - name: Record digest
+        id: digest
+        run: echo "digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${IMAGE}:altare")" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Smoke test published image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    needs: [merge]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the published tag
+        run: docker pull ghcr.io/ferdoussss/freellmapi:altare
+
+      # Runs the container for real: uid 1000, writable /data without chown,
+      # /api/ping, /v1/models auth, healthcheck, restart persistence, and the
+      # loud failure on a root-owned volume.
+      - name: Run the Altare smoke test
+        run: scripts/altare-docker-smoke.sh ghcr.io/ferdoussss/freellmapi:altare
+
+      - name: Summary
+        run: |
+          {
+            echo "### Altare image published"
+            echo ""
+            echo "- \`ghcr.io/ferdoussss/freellmapi:altare\` (amd64 + arm64)"
+            echo "- \`ghcr.io/ferdoussss/freellmapi:altare-sha-${GITHUB_SHA::12}\`"
+            echo "- Manifest digest: \`${{ needs.merge.outputs.digest }}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
