@@ -43,6 +43,8 @@ Your router updates its own model catalog from a signed feed: new free models, q
 > then [FREE_DEPLOYMENT.md](FREE_DEPLOYMENT.md), [IPHONE_SETUP.md](IPHONE_SETUP.md),
 > [API_INTEGRATION.md](API_INTEGRATION.md), [DEPLOYMENT.md](DEPLOYMENT.md) and
 > [SECURITY_CHECKLIST.md](SECURITY_CHECKLIST.md).
+> The free multimodal API inventory and provider eligibility rules are documented in
+> [FREE_MULTIMODAL_PROVIDER_REGISTRY.md](FREE_MULTIMODAL_PROVIDER_REGISTRY.md).
 
 ## Contents
 
