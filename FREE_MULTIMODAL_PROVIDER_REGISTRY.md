@@ -42,7 +42,7 @@ The classifications below are conservative and reflect public documentation chec
 
 | Provider | Capabilities to evaluate | Access class | Published free allowance / condition | Integration status |
 |---|---|---|---|---|
-| Google Gemini API | Chat/coding, vision, selected image/audio understanding, selected TTS/STT, embeddings | `recurring_free` (model- and region-specific) | Selected models are free in AI Studio Free tier; limits are project/model-specific and shown in AI Studio. Free-tier content may be used to improve Google products. | Existing Google adapter; verify each model row and modality independently |
+| Google Gemini API | Chat/coding, vision, selected image/audio understanding, selected TTS/STT, embeddings | `recurring_free` (model- and region-specific) | Selected models may be free in AI Studio Free tier; limits are project/model-specific and shown in AI Studio. Eligibility is account/project-dependent and some otherwise valid projects are explicitly ineligible for Free-tier inference. Free-tier content may be used to improve Google products. | Existing Google adapter; verify each model row and modality independently |
 | Groq | Chat/coding, Whisper STT, Orpheus TTS | `recurring_free` | Free-plan limits are per model and organization. Current published examples include 10 RPM / 100 RPD for GPT-OSS models and Whisper limits of 1.8K audio seconds/hour and 7.2K/day. Check account limits. | Existing chat adapter; TTS/STT routes must be tested separately |
 | Cloudflare Workers AI | Chat, vision, image, embeddings, reranking, audio/speech models where available | `recurring_free` | 10,000 Neurons/day on Workers Free, resets 00:00 UTC; shared compute budget across models. Some named frontier models require paid billing. | Existing Cloudflare adapter; model-level eligibility and modality coverage required |
 | Tavily | AI web search, extract | `recurring_free` | 1,000 credits/month with free API key and no card; keyless mode is free but rate-limited. | Existing search adapter; already represented in search subsystem |
@@ -138,6 +138,7 @@ Never store credentials in catalog rows. Keep the runtime model catalog authorit
 
 ## Source-backed cautions
 
+- Google Gemini Free-tier eligibility is not universal; the provider says eligibility is evaluated automatically at account/project level. A valid API key or successful model-list call does not prove inference is free-tier enabled.
 - Cloudflare's 10,000 Neurons/day is one shared compute allowance, not 10,000 calls or tokens; some models require paid billing.
 - Groq limits are organization-level and vary by model. Use the live account Limits page, not a copied quota.
 - Pollinations' zero-price models share account-level rolling limits; the presence of a zero-price model does not guarantee the entire request is free.
