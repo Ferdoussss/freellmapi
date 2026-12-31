@@ -90,6 +90,36 @@ These should never be included in a monthly free-budget total. Add a provider he
 - Brave Search: the recurring $5 monthly credits require a card and activated plan; it is not no-card.
 - Paid-only/retired providers or models (including retired SambaNova rows) must be disabled, not silently kept in the free pool.
 
+
+## What the current fork already implements (source-code allowlists)
+
+This section is a code inventory, not a claim that every provider currently has a free model or working account key. The checked `main` branch already contains modality-specific registries in `server/src/services/media.ts`:
+
+- **Generative media adapters** (`MEDIA_PLATFORMS`): `60db`, `cloudinary`, `blaze`, `aihorde`, `xkiro`, `nvidia`, `pollinations`, `cloudflare`, `siliconflow`, `google`, `speechify`, `electronhub`, `freeai`, `kenari`, `plugsky`, `ovh`, `mistral`, `novai`, `varosity`, `rime`, `groq`, `freetts`, `replicavox`, `typecast`, `cartesia`, `silvr`, `apify`, `hfspaces`.
+- **Video adapters** (`VIDEO_PLATFORMS`): `pollinations`, `huggingface`, `novai`, `varosity`, `apify`, `hfspaces`.
+- **Speech-to-text adapters** (`TRANSCRIPTION_PLATFORMS`): `60db`, `groq`, `cloudflare`, `typhoon`, `mistral`, `cohere`, `ovh`, `freeai`, `google`, `rime`, `electronhub`, `cartesia`, `silvr`, `speechflow`, `sttai`, `puter`.
+- **Embeddings** are a separate model family and route; provider allowlists and model rows are maintained in `server/src/services/embeddings.ts` and the signed catalog.
+- **Search** is a separate `search` modality. The code has dedicated adapters for Tavily, Exa, Firecrawl, Linkup, Parallel, Keenable, Outcrawl, TinyFish, SerpSearch and Brave.
+- **Chat/coding and vision** use the chat provider registry and capability metadata; a model must explicitly advertise vision support to accept image input.
+
+Important catalog behavior:
+- Media, video, transcription, embeddings and search rows are not seeded from a bundled list of guessed models. They arrive through the published/signed catalog and are gated by the matching modality allowlist.
+- The code documents a release gate: catalog rows are Premium first and become available on Free after 30 days. This is a product/catalog eligibility gate, separate from the provider's own free quota.
+- Adding a provider class alone does not create an enabled model row. The signed catalog must contain a model entry, correct modality, free-tier eligibility and accurate quota metadata.
+- The source tree already contains 117 provider registration calls in `server/src/providers/index.ts` (some are OpenAI-compatible gateways and some specialist adapters). This is not 117 verified free API providers.
+
+## No-card free inventory versus integrations
+
+Do not turn every adapter into a free provider. For each current catalog row, check all of:
+1. Provider's official price and free allowance.
+2. Whether a card, billing profile, phone verification, region, invitation, or paid subscription is required.
+3. Whether the allowance is recurring, one-time, or shared across keys/models.
+4. Whether the specific model is zero-priced and enabled for this account.
+5. Whether the current provider API accepts the modality in the catalog row.
+6. Whether a smoke test succeeds without enabling pay-as-you-go.
+
+The operator-facing free inventory must be built from the intersection of (a) the signed model catalog, (b) the adapter allowlist for that modality, (c) provider's current official free-tier rules, and (d) the user's own enabled/healthy credentials. Never infer a free route from the provider registration list alone.
+
 ## Required machine-readable fields for every provider/model row
 
 The live catalog should expose at least:
